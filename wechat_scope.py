@@ -1,0 +1,92 @@
+import os
+import re
+import stat
+from pathlib import Path
+
+MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
+QUARANTINE = "待删除"
+FILE_TYPES = ("全部类型", "文件", "图片", "视频", "语音", "其他")
+MEDIA_FOLDERS = {
+    "file": "文件", "img": "图片", "image": "图片",
+    "video": "视频", "audio": "语音", "voice": "语音",
+}
+EXTENSIONS = {
+    "图片": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"},
+    "视频": {".mp4", ".mov", ".mkv", ".avi", ".webm"},
+    "语音": {".amr", ".silk", ".mp3", ".wav", ".m4a"},
+}
+
+
+def is_link(path):
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def account_layout(path):
+    return any((path / folder).is_dir() for folder in ("FileStorage", "msg"))
+
+
+def discover_accounts(root):
+    root = Path(root)
+    if is_link(root):
+        raise OSError("扫描根目录是链接")
+    if account_layout(root):
+        return {root.name: root}
+    accounts = {}
+    for container in (root, root / "WeChat Files", root / "xwechat_files"):
+        if not container.is_dir() or is_link(container):
+            continue
+        for child in sorted(container.iterdir()):
+            if child.is_dir() and not is_link(child) and account_layout(child):
+                accounts[str(child.relative_to(root))] = child
+    return accounts
+
+
+def media_type(path, account, scoped):
+    directories = [part.lower() for part in path.relative_to(account).parts[:-1]]
+    if not scoped:
+        return next((kind for kind, types in EXTENSIONS.items()
+                     if path.suffix.lower() in types), "文件")
+    if len(directories) < 2 or directories[0] not in ("filestorage", "msg"):
+        return None
+    if directories[1] in MEDIA_FOLDERS:
+        return MEDIA_FOLDERS[directories[1]]
+    if directories[1] in ("attach", "msgattach") and len(directories) > 3:
+        media_parts = directories[3:]
+        if MONTH.fullmatch(media_parts[0]):
+            media_parts = media_parts[1:]
+        return MEDIA_FOLDERS.get(media_parts[0], "其他") if media_parts else "其他"
+    return None
+
+
+def media_files(account, category, month):
+    account = Path(account)
+    scoped = account_layout(account)
+    for directory, subdirs, files in os.walk(account):
+        base = Path(directory)
+        safe_subdirs = []
+        for name in subdirs:
+            try:
+                if name != QUARANTINE and not is_link(base / name):
+                    safe_subdirs.append(name)
+            except OSError:
+                continue
+        if scoped and base == account:
+            safe_subdirs = [name for name in safe_subdirs if name.lower() in ("filestorage", "msg")]
+        subdirs[:] = safe_subdirs
+        for name in files:
+            path = base / name
+            kind = media_type(path, account, scoped)
+            if kind is None or category not in (FILE_TYPES[0], kind):
+                continue
+            if month and not any(MONTH.fullmatch(part) and month == part
+                                 for part in base.relative_to(account).parts):
+                continue
+            try:
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and not is_link(path):
+                    yield path, kind, info
+            except OSError:
+                continue

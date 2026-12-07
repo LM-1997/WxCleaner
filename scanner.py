@@ -1,6 +1,7 @@
 import os
 import hashlib
 from pathlib import Path
+from wechat_scope import FILE_TYPES, media_files
 from collections import defaultdict
 
 def calculate_hash(file_path, block_size=65536, partial=False):
@@ -29,34 +30,27 @@ def find_duplicates(scan_path, progress_callback=None):
     返回格式: {hash: [path1, path2, ...]}
     progress_callback: function(current, total, status_text)
     """
-    # 0. 预扫描：统计文件总数
+    return scan_media(scan_path, progress_callback=progress_callback)[0]
+
+
+def scan_media(scan_path, category=FILE_TYPES[0], month="", progress_callback=None):
     if progress_callback:
         progress_callback(0, 0, "正在统计文件总数...")
-    
-    total_files = 0
-    for root, _, files in os.walk(scan_path):
-        total_files += len(files)
-    
-    if progress_callback:
-        progress_callback(0, total_files, f"共找到 {total_files} 个文件，开始分析...")
 
-    # 1. 按大小对文件进行初步分组
     size_groups = defaultdict(list)
-    processed_count = 0
-    
-    for root, _, files in os.walk(scan_path):
-        for name in files:
-            path = os.path.join(root, name)
-            try:
-                size = os.path.getsize(path)
-                if size > 0: # 忽略空文件
-                    size_groups[size].append(path)
-            except OSError:
-                continue
-            
-            processed_count += 1
-            if progress_callback and processed_count % 100 == 0: # 每100个文件更新一次，避免UI刷新过频
-                progress_callback(processed_count, total_files, "正在按大小筛选...")
+    file_stats = {}
+    seen = set()
+    for path, kind, info in media_files(scan_path, category, month):
+        identity = (info.st_dev, info.st_ino)
+        if info.st_ino and identity in seen:
+            continue
+        seen.add(identity)
+        path = str(path)
+        file_stats[path] = (kind, info)
+        if info.st_size > 0:
+            size_groups[info.st_size].append(path)
+
+    total_files = len(file_stats)
 
     # 2. 对大小相同的文件，计算头部哈希 (Partial Hash)
     # 此时进度条可以跳过一部分，或者重新映射。
@@ -105,7 +99,7 @@ def find_duplicates(scan_path, progress_callback=None):
                 progress_callback(p, total_files, "正在进行全量校验...")
 
     # 4. 过滤掉没有重复的文件
-    return {h: paths for h, paths in duplicates.items() if len(paths) > 1}
+    return {h: paths for h, paths in duplicates.items() if len(paths) > 1}, file_stats
 
 if __name__ == "__main__":
     # 简单测试逻辑

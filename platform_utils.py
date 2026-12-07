@@ -34,12 +34,15 @@ def should_load_ico():
 def get_default_wechat_path():
     """
     获取不同操作系统下微信接收文件的默认存储路径。
-    - Windows: ~/Documents/WeChat Files
+    - Windows: ~/Documents/WeChat Files 或 ~/Documents/xwechat_files
     - macOS: ~/Library/Containers/com.tencent.xinWeChat/
     - Linux: 无固定标准路径，返回空字符串
     """
     if sys.platform == "win32":
-        return os.path.join(os.path.expanduser("~"), "Documents", "WeChat Files")
+        documents = os.path.join(os.path.expanduser("~"), "Documents")
+        candidates = [os.path.join(documents, name) for name in ("WeChat Files", "xwechat_files")]
+        existing = [path for path in candidates if os.path.isdir(path)]
+        return documents if len(existing) == 2 else next(iter(existing), "")
     elif sys.platform == "darwin":
         return os.path.expanduser("~/Library/Containers/com.tencent.xinWeChat/")
     return ""
