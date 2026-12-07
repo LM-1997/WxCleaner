@@ -68,54 +68,65 @@ class WxCleanerApp:
         self.snapshot_stale = False
         self.snapshot_time = ""
         self.busy = False
-        self.setup_ui()
         self.full_account = False
         self.scan_month = ""
         self.cache_stats = {}
         self.scan_settings = None
+        self.setup_ui()
         self.scan_path.trace_add("write", self.refresh_accounts)
         self.refresh_accounts()
 
     def setup_ui(self):
-        # 主容器
         main_frame = ttk.Frame(self.root, padding="15")
         main_frame.pack(fill=BOTH, expand=YES)
         
-        # --- 顶部工具栏 ---
-        top_frame = ttk.Labelframe(main_frame, text="扫描设置", padding="10")
+        self.tabs = ttk.Notebook(main_frame)
+        self.tabs.pack(fill=BOTH, expand=YES)
+        self.scan_page, self.results_page, self.staging_page = (
+            ttk.Frame(self.tabs, padding=16) for _ in range(3)
+        )
+        for page, title in ((self.scan_page, "1  扫描"), (self.results_page, "2  查看副本"),
+                            (self.staging_page, "3  暂存与恢复")):
+            self.tabs.add(page, text=title)
+        self.tabs.tab(self.results_page, state="disabled")
+        self.build_staging_page(self.staging_page)
+        self.tabs.bind("<<NotebookTabChanged>>", self.on_page_change)
+
+        top_frame = ttk.Labelframe(self.scan_page, text="微信数据目录", padding=12)
         top_frame.pack(fill=X, pady=(0, 10))
-        
-        ttk.Label(top_frame, text="扫描路径:", font=self.ui_font_bold).pack(side=LEFT)
         self.entry = ttk.Entry(top_frame, textvariable=self.scan_path, font=self.ui_font_normal)
-        self.entry.pack(side=LEFT, fill=X, expand=YES, padx=10)
-        
-        ttk.Button(top_frame, text="浏览", command=self.browse_folder, bootstyle="outline-primary").pack(side=LEFT, padx=5)
-        self.scan_button = ttk.Button(top_frame, text="开始扫描", command=self.start_scan_thread, bootstyle="primary")
-        self.scan_button.pack(side=LEFT, padx=5)
+        self.entry.pack(side=LEFT, fill=X, expand=YES)
+        self.folder_button = ttk.Button(top_frame, text="选择目录", command=self.browse_folder)
+        self.folder_button.pack(side=LEFT, padx=(8, 0))
 
-        filters = ttk.Frame(main_frame)
-        filters.pack(fill=X, pady=(0, 10))
-        ttk.Label(filters, text="微信账号").pack(side=LEFT)
-        self.account_box = ttk.Combobox(filters, state="readonly", width=28)
-        self.account_box.pack(side=LEFT, padx=(6, 16))
-        ttk.Label(filters, text="附件类型").pack(side=LEFT)
-        self.category_box = ttk.Combobox(filters, state="readonly", values=FILE_TYPES, width=10)
+        identity = ttk.Frame(self.scan_page)
+        identity.pack(fill=X, pady=(0, 12))
+        ttk.Label(identity, text="微信账号").pack(side=LEFT)
+        self.account_box = ttk.Combobox(identity, state="readonly", width=32)
+        self.account_box.pack(side=LEFT, padx=8)
+        self.account_box.bind("<<ComboboxSelected>>", self.refresh_scan_history)
+        self.account_label = ttk.Label(identity, bootstyle="secondary")
+        self.account_label.pack(side=LEFT, padx=8)
+
+        filters = ttk.Labelframe(self.scan_page, text="扫描范围", padding=12)
+        filters.pack(fill=X, pady=(0, 12))
+        ttk.Label(filters, text="附件类型").grid(row=0, column=0, sticky=W)
+        self.category_box = ttk.Combobox(filters, state="readonly", values=FILE_TYPES, width=12)
         self.category_box.current(0)
-        self.category_box.pack(side=LEFT, padx=(6, 16))
-        ttk.Label(filters, text="日期文件夹").pack(side=LEFT)
+        self.category_box.grid(row=0, column=1, padx=(8, 20), sticky=W)
+        ttk.Label(filters, text="月份").grid(row=0, column=2, sticky=W)
         self.month = ttk.Entry(filters, width=12)
-        self.month.pack(side=LEFT, padx=6)
-        ttk.Label(filters, text="YYYY-MM，留空扫描全部").pack(side=LEFT)
-        options = ttk.Frame(main_frame)
-        options.pack(fill=X, pady=(0, 10))
+        self.month.grid(row=0, column=3, padx=8, sticky=W)
+        ttk.Label(filters, text="YYYY-MM，留空扫描全部").grid(row=0, column=4, sticky=W)
         self.cross_month = tk.BooleanVar()
-        ttk.Checkbutton(options, text="全账号查重，仅移动指定月份",
-                        variable=self.cross_month).pack(side=LEFT)
-        ttk.Button(options, text="清理批次", command=self.show_batches).pack(side=RIGHT)
-        ttk.Button(options, text="扫描记录", command=self.show_scans).pack(side=RIGHT, padx=6)
-        ttk.Button(options, text="月度看板", command=self.show_monthly).pack(side=RIGHT, padx=6)
+        ttk.Checkbutton(filters, text="跨月比较，在结果中只允许暂存指定月份",
+                        variable=self.cross_month).grid(row=1, column=0, columnspan=5, sticky=W, pady=(8, 0))
+        self.scan_button = ttk.Button(self.scan_page, text="开始新扫描", command=self.start_scan_thread,
+                                      bootstyle="primary")
+        self.scan_button.pack(anchor=W, pady=(0, 12))
+        self.setup_scan_history()
 
-        dashboard = ttk.Labelframe(main_frame, text="存储看板", padding=10)
+        dashboard = ttk.Labelframe(self.results_page, text="存储看板", padding=10)
         dashboard.pack(fill=X, pady=(0, 10))
         self.dashboard_text = ttk.Label(dashboard, text="扫描完成后显示当前范围的统计")
         self.dashboard_text.pack(anchor=W)
@@ -126,13 +137,14 @@ class WxCleanerApp:
         self.chart_type = ttk.Combobox(controls, state="readonly", values=FILE_TYPES, width=14)
         self.chart_type.set(FILE_TYPES[0])
         self.chart_type.pack(side=LEFT, padx=6)
+        ttk.Button(controls, text="月度看板", command=self.show_monthly).pack(side=RIGHT)
         self.chart_type.bind("<<ComboboxSelected>>", self.render_dashboard)
         self.chart = tk.Canvas(dashboard, height=120, highlightthickness=0, background=ttk.Style().colors.bg)
         self.chart.pack(fill=X)
         self.chart.bind("<Configure>", self.render_dashboard)
         
         # --- 中间列表区域 ---
-        list_frame = ttk.Labelframe(main_frame, text="重复文件列表 (红色标记为建议清理项)", padding="10")
+        list_frame = ttk.Labelframe(self.results_page, text="重复副本", padding="10")
         list_frame.pack(fill=BOTH, expand=YES)
         cleanup_filters = ttk.Frame(list_frame)
         cleanup_filters.pack(fill=X, pady=(0, 6))
@@ -159,7 +171,7 @@ class WxCleanerApp:
         tree_scroll.config(command=self.tree.yview)
         
         # 列标题设置
-        self.tree.heading("num", text="序号", anchor=CENTER, command=lambda: self.sort_column("num", False))
+        self.tree.heading("num", text="重复组", anchor=CENTER, command=lambda: self.sort_column("num", False))
         self.tree.heading("path", text="文件路径", command=lambda: self.sort_column("path", False))
         self.tree.heading("size", text="大小", command=lambda: self.sort_column("size", False))
         self.tree.heading("mtime", text="修改时间", command=lambda: self.sort_column("mtime", False))
@@ -202,15 +214,29 @@ class WxCleanerApp:
         self.status_label = ttk.Label(info_frame, text="准备就绪", bootstyle="secondary", font=self.ui_font_normal)
         self.status_label.pack(side=LEFT)
         
-        self.selection_label = ttk.Label(info_frame, text="", bootstyle="danger", font=self.ui_font_bold)
+        result_actions = ttk.Frame(self.results_page, padding=(0, 10, 0, 0))
+        result_actions.pack(fill=X)
+        self.results_destination = ttk.Label(self.results_page, bootstyle="secondary", wraplength=1000)
+        self.results_destination.pack(fill=X, pady=(6, 0))
+        self.selection_label = ttk.Label(result_actions, text="", bootstyle="danger", font=self.ui_font_bold)
         self.selection_label.pack(side=LEFT, padx=20)
         
         # 按钮
-        btn_frame = ttk.Frame(info_frame)
+        btn_frame = ttk.Frame(result_actions)
         btn_frame.pack(side=RIGHT)
         
-        ttk.Button(btn_frame, text="选择当前类型的建议项", command=self.select_all_duplicates, bootstyle="warning-outline").pack(side=LEFT, padx=5)
+        ttk.Button(btn_frame, text="选择建议暂存项", command=self.select_all_duplicates, bootstyle="warning-outline").pack(side=LEFT, padx=5)
         ttk.Button(btn_frame, text="预览并暂存", command=self.delete_selected, bootstyle="danger").pack(side=LEFT, padx=5)
+
+    def show_page(self, page):
+        self.tabs.select({"scan": self.scan_page, "results": self.results_page,
+                          "staging": self.staging_page}[page])
+
+    def on_page_change(self, _event=None):
+        if self.tabs.select() == str(self.staging_page):
+            self.refresh_staging_page()
+        elif self.tabs.select() == str(self.scan_page):
+            self.refresh_scan_history()
 
     def browse_folder(self):
         path = filedialog.askdirectory()
@@ -236,10 +262,15 @@ class WxCleanerApp:
         self.account_box.set(ordinary if choices == [ordinary] else "")
         if len(self.accounts) == 1:
             self.account_box.current(0)
+        self.refresh_scan_history()
 
     def set_busy(self, busy):
         self.busy = busy
         self.scan_button.configure(state="disabled" if busy else "normal")
+        self.folder_button.configure(state="disabled" if busy else "normal")
+        self.entry.configure(state="disabled" if busy else "normal")
+        self.account_box.configure(state="disabled" if busy else "readonly")
+        self.history_open.configure(state="disabled" if busy or not self.scan_records else "normal")
 
     def current_settings(self):
         return (self.scan_path.get().strip(), self.account_box.get(),
@@ -299,6 +330,7 @@ class WxCleanerApp:
         if self.full_account:
             self.scope_label = f"{account} / {self.category_box.get()} / 全账号扫描，仅移动 {month}"
         self.set_busy(True)
+        self.tabs.tab(self.results_page, state="disabled")
         self.clear_results()
         self.dashboard_text.config(text="正在扫描…")
         self.draw_dashboard()
@@ -343,84 +375,103 @@ class WxCleanerApp:
             self.cache_stats = cache_stats
             self.set_busy(False)
             self.update_results()
+            self.refresh_scan_history()
+            self.tabs.tab(self.results_page, state="normal")
+            self.show_page("results")
             if history_error:
                 messagebox.showwarning("扫描记录保存失败", history_error)
 
         self.root.after(0, finished)
 
-    def show_scans(self):
-        if self.busy:
-            return
-        path, account, *_ = self.current_settings()
-        if not path or self.account_error or (self.accounts and account not in self.accounts):
-            messagebox.showinfo("扫描记录", "请先选择有效的目录和账号")
-            return
-        directory = Path(self.accounts.get(account, path)).absolute()
-        try:
-            records = list_scans(directory)
-        except (OSError, sqlite3.Error, ValueError) as error:
-            messagebox.showerror("扫描记录", str(error))
-            return
-        if not records:
-            messagebox.showinfo("扫描记录", "该目录尚无扫描记录")
-            return
+    def setup_scan_history(self):
+        area = ttk.Labelframe(self.scan_page, text="最近的扫描记录", padding=12)
+        area.pack(fill=BOTH, expand=YES)
+        self.history_status = ttk.Label(area, bootstyle="secondary")
+        self.history_status.pack(anchor=W, pady=(0, 6))
+        table_frame = ttk.Frame(area)
+        table_frame.pack(fill=BOTH, expand=YES)
+        self.history_table = ttk.Treeview(table_frame, columns=("time", "type", "scope", "count", "state"),
+                                          show="headings", selectmode="browse", height=5)
+        for column, title, width in (("time", "扫描时间", 200), ("type", "附件", 90),
+                                      ("scope", "扫描范围", 190), ("count", "文件数", 80),
+                                      ("state", "记录状态", 100)):
+            self.history_table.heading(column, text=title)
+            self.history_table.column(column, width=width)
+        scroll = ttk.Scrollbar(table_frame, command=self.history_table.yview)
+        scroll.pack(side=RIGHT, fill=Y)
+        self.history_table.configure(yscrollcommand=scroll.set)
+        self.history_table.pack(fill=BOTH, expand=YES)
+        self.history_table.bind("<Double-1>", self.open_scan_record)
+        self.history_open = ttk.Button(area, text="打开选中记录", command=self.open_scan_record)
+        self.history_open.pack(anchor=E, pady=(8, 0))
+        self.scan_records = []
 
-        content = self.result_window("扫描记录", str(directory), "800x410")
-        window = content.winfo_toplevel()
-        window.grab_set()
-        table = ttk.Treeview(content, columns=("time", "type", "month", "count", "status"),
-                             show="headings", selectmode="browse")
-        for name, title, width in (("time", "扫描时间", 220), ("type", "附件类型", 90),
-                                   ("month", "范围", 200), ("count", "文件数", 80),
-                                   ("status", "状态", 100)):
-            table.heading(name, text=title)
-            table.column(name, width=width)
-        for index, record in enumerate(records):
-            scope = (f"全账号，仅移动 {record.month}" if record.full_account
+    def selected_directory(self):
+        path, account, *_ = self.current_settings()
+        if not path or not Path(path).is_dir() or self.account_error or not account:
+            return None
+        if self.accounts and account not in self.accounts:
+            return None
+        return Path(self.accounts.get(account, path)).absolute()
+
+    def refresh_scan_history(self, _event=None):
+        directory = self.selected_directory()
+        self.account_label.config(text=self.account_error or (
+            "请先选择微信账号" if self.accounts and not directory else ""
+        ))
+        self.history_table.delete(*self.history_table.get_children())
+        self.scan_records = []
+        if directory:
+            try:
+                self.scan_records = list_scans(directory)
+                detail = "可直接打开记录，无需重扫" if self.scan_records else "该目录尚无扫描记录"
+            except (OSError, sqlite3.Error, ValueError) as error:
+                detail = f"读取记录失败：{error}"
+        else:
+            detail = "选择目录和账号后显示扫描记录"
+        self.history_status.configure(text=detail)
+        for index, record in enumerate(self.scan_records):
+            scope = (f"全账号，仅暂存 {record.month}" if record.full_account
                      else record.month or "全部月份")
-            table.insert("", END, iid=str(index), values=(
+            self.history_table.insert("", END, iid=str(index), values=(
                 record.created_at, record.category, scope, record.file_count,
                 "仅供查看" if record.stale else "可打开",
             ))
-        scrollbar = ttk.Scrollbar(content, command=table.yview)
-        scrollbar.pack(side=RIGHT, fill=Y)
-        table.configure(yscrollcommand=scrollbar.set)
-        table.pack(fill=BOTH, expand=True)
-        table.selection_set("0")
-        ttk.Label(content, text="记录反映扫描时的状态。移动前会核验文件内容。").pack(anchor=W, pady=6)
+        if self.scan_records:
+            self.history_table.selection_set("0")
+        self.history_open.configure(state="normal" if self.scan_records and not self.busy else "disabled")
 
-        def open_record(_event=None):
-            selected = table.selection()
-            if not selected:
-                return
-            record = records[int(selected[0])]
-            try:
-                duplicates, file_stats = load_scan(directory, record.id)
-            except (OSError, sqlite3.Error, ValueError) as error:
-                messagebox.showerror("打开扫描记录", str(error), parent=window)
-                return
-            self.clear_results()
-            self.scanned_path = directory
-            self.category_box.set(record.category)
-            self.month.delete(0, END)
-            self.month.insert(0, record.month)
-            self.cross_month.set(record.full_account)
-            self.scan_settings = self.current_settings()
-            self.full_account = record.full_account
-            self.scan_month = record.month
-            self.snapshot_time = str(record.created_at)
-            self.snapshot_stale = record.stale
-            self.cleanup_type.current(0)
-            self.cache_stats = {}
-            scope = (f"全账号扫描，仅移动 {record.month}" if record.full_account
-                     else record.month or "全部月份")
-            self.scope_label = f"{account} / {record.category} / {scope}"
-            self.duplicates, self.file_stats = duplicates, file_stats
-            self.update_results()
-            window.destroy()
-
-        table.bind("<Double-1>", open_record)
-        ttk.Button(content, text="打开选中记录", command=open_record).pack(anchor=E)
+    def open_scan_record(self, _event=None):
+        selected = self.history_table.selection()
+        directory = self.selected_directory()
+        if self.busy or not selected or directory is None:
+            return
+        record = self.scan_records[int(selected[0])]
+        try:
+            duplicates, file_stats = load_scan(directory, record.id)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            messagebox.showerror("打开扫描记录", str(error))
+            return
+        self.clear_results()
+        self.scanned_path = directory
+        self.category_box.set(record.category)
+        self.month.delete(0, END)
+        self.month.insert(0, record.month)
+        self.cross_month.set(record.full_account)
+        self.scan_settings = self.current_settings()
+        self.full_account = record.full_account
+        self.scan_month = record.month
+        self.snapshot_time = str(record.created_at)
+        self.snapshot_stale = record.stale
+        self.cleanup_type.current(0)
+        self.cache_stats = {}
+        scope = (f"全账号扫描，仅暂存 {record.month}" if record.full_account
+                 else record.month or "全部月份")
+        self.scope_label = f"{self.account_box.get()} / {record.category} / {scope}"
+        self.duplicates, self.file_stats = duplicates, file_stats
+        self.update_results()
+        self.tabs.tab(self.results_page, state="normal")
+        self.show_page("results")
 
     @staticmethod
     def format_size(size):
@@ -492,93 +543,171 @@ class WxCleanerApp:
         ttk.Label(content, text=scope).pack(anchor=W, pady=(0, 8))
         return content
 
+    def build_staging_page(self, parent):
+        content = ttk.Frame(parent, padding=12)
+        content.pack(fill=BOTH, expand=True)
+        self.staging_path = tk.StringVar()
+        self.batch_path = tk.StringVar()
+        self.staging_status = tk.StringVar()
+        self.staging_batches = {}
+        self.staging_last = None
+
+        folders = ttk.Frame(content)
+        folders.pack(fill=X)
+        ttk.Label(folders, text="暂存位置").pack(side=LEFT)
+        ttk.Entry(folders, textvariable=self.staging_path, state="readonly").pack(
+            side=LEFT, fill=X, expand=True, padx=8)
+        ttk.Button(folders, text="打开暂存根目录", command=self.open_staging_root).pack(side=LEFT)
+        batch_list = ttk.Frame(content)
+        batch_list.pack(fill=X, pady=(10, 6))
+        self.staging_rows = ttk.Treeview(batch_list, columns=("date", "batch", "count"),
+                                         show="headings", height=6, selectmode="browse")
+        for column, title, width in (("date", "暂存时间", 180), ("batch", "批次", 280),
+                                     ("count", "待恢复", 120)):
+            self.staging_rows.heading(column, text=title)
+            self.staging_rows.column(column, width=width)
+        rows_scroll = ttk.Scrollbar(batch_list, command=self.staging_rows.yview)
+        rows_scroll.pack(side=RIGHT, fill=Y)
+        self.staging_rows.configure(yscrollcommand=rows_scroll.set)
+        self.staging_rows.pack(side=LEFT, fill=X, expand=True)
+        self.staging_rows.bind("<<TreeviewSelect>>", self.show_staging_selection)
+
+        batch_folder = ttk.Frame(content)
+        batch_folder.pack(fill=X)
+        ttk.Label(batch_folder, text="批次文件目录").pack(side=LEFT)
+        ttk.Entry(batch_folder, textvariable=self.batch_path, state="readonly").pack(
+            side=LEFT, fill=X, expand=True, padx=8)
+        ttk.Button(batch_folder, text="打开批次文件目录", command=self.open_staging_batch).pack(side=LEFT)
+
+        files = ttk.Frame(content)
+        files.pack(fill=BOTH, expand=True, pady=8)
+        self.staging_files = ttk.Treeview(files, columns=("relative",), show="headings",
+                                          selectmode="none")
+        self.staging_files.heading("relative", text="待恢复文件的原相对路径")
+        scroll = ttk.Scrollbar(files, command=self.staging_files.yview)
+        scroll.pack(side=RIGHT, fill=Y)
+        self.staging_files.configure(yscrollcommand=scroll.set)
+        self.staging_files.pack(side=LEFT, fill=BOTH, expand=True)
+        actions = ttk.Frame(content)
+        actions.pack(fill=X)
+        ttk.Label(actions, textvariable=self.staging_status, wraplength=680).pack(side=LEFT)
+        self.restore_button = ttk.Button(actions, text="恢复本批次", command=self.restore_staging_batch)
+        self.restore_button.pack(side=RIGHT)
+
     def show_batches(self):
-        if self.busy:
+        self.tabs.select(self.staging_page)
+        self.refresh_staging_page()
+
+    def refresh_staging_page(self):
+        root = self.selected_directory()
+        self.staging_rows.delete(*self.staging_rows.get_children())
+        self.staging_batches.clear()
+        self.staging_path.set("")
+        if root is None:
+            self.staging_status.set("请在扫描页选择数据目录和账号。")
+            self.show_staging_selection()
             return
-        path, account, *_ = self.current_settings()
-        if not path or self.account_error or (self.accounts and account not in self.accounts):
-            messagebox.showinfo("清理批次", "请先选择有效的目录和账号")
-            return
-        directory = Path(self.accounts.get(account, path)).absolute()
+        directory = root / QUARANTINE
+        self.staging_path.set(str(directory))
         try:
-            batches = list_batches(directory)
+            batches = list_batches(root)
+            self.staging_batches.update({str(batch.directory): batch for batch in batches})
+            if directory.is_dir():
+                for entry in sorted(directory.iterdir()):
+                    if entry.is_dir() and not is_link(entry):
+                        self.staging_batches.setdefault(str(entry), None)
         except OSError as error:
-            messagebox.showerror("清理批次", str(error))
+            self.staging_status.set(str(error))
+        else:
+            self.staging_status.set("选择批次可打开文件目录或恢复。" if self.staging_batches
+                                    else "这个账号还没有暂存批次。")
+        for key, batch in self.staging_batches.items():
+            values = ((batch.created_at, batch.directory.name, batch.available_count)
+                      if batch else ("旧批次", Path(key).name, "手动恢复"))
+            self.staging_rows.insert("", END, iid=key, values=values)
+        if self.staging_batches:
+            first = (self.staging_last if self.staging_last in self.staging_batches
+                     else next(iter(self.staging_batches)))
+            self.staging_rows.selection_set(first)
+        self.show_staging_selection()
+
+    def show_staging_selection(self, _event=None):
+        selection = self.staging_rows.selection()
+        self.staging_files.delete(*self.staging_files.get_children())
+        self.batch_path.set("")
+        self.restore_button.configure(state="disabled")
+        if not selection:
             return
-        if not batches:
-            messagebox.showinfo("清理批次", "没有带记录的清理批次。旧批次可按暂存目录结构手动恢复。")
+        key = selection[0]
+        batch = self.staging_batches[key]
+        self.batch_path.set(str(batch.directory / "files") if batch else key)
+        if batch:
+            pending = [relative for relative in batch.files
+                       if batch.destination(batch.root / relative).is_file()]
+            self.staging_status.set(f"本批次还有 {len(pending)} 件文件可恢复。")
+            for relative in pending:
+                self.staging_files.insert("", END, values=(str(relative),))
+            if pending and not self.busy:
+                self.restore_button.configure(state="normal")
+        else:
+            self.staging_status.set("旧批次没有恢复清单。打开目录后按原相对路径手动恢复。")
+
+    def open_staging_root(self):
+        self.open_staging_folder(self.staging_path.get())
+
+    def open_staging_batch(self):
+        self.open_staging_folder(self.batch_path.get())
+
+    def open_staging_folder(self, value):
+        try:
+            if not value or not Path(value).is_dir() or is_link(Path(value)):
+                messagebox.showinfo("打开目录", "该暂存目录尚不可用。")
+                return
+            open_in_file_manager(value)
+        except OSError as error:
+            messagebox.showerror("打开目录", str(error))
+
+    def restore_staging_batch(self):
+        selection = self.staging_rows.selection()
+        if self.busy or not selection:
             return
-        content = self.result_window("清理批次", str(directory), "710x370")
-        window = content.winfo_toplevel()
-        window.grab_set()
-        table = ttk.Frame(content)
-        table.pack(fill=BOTH, expand=True, pady=(0, 8))
-        rows = ttk.Treeview(table, columns=("date", "batch", "count"),
-                            show="headings", selectmode="browse")
-        scrollbar = ttk.Scrollbar(table, orient=VERTICAL, command=rows.yview)
-        scrollbar.pack(side=RIGHT, fill=Y)
-        rows.configure(yscrollcommand=scrollbar.set)
-        for column, label, width in (("date", "时间", 150), ("batch", "批次", 300),
-                                     ("count", "待恢复文件", 105)):
-            rows.heading(column, text=label)
-            rows.column(column, width=width)
-        rows.pack(side=LEFT, fill=BOTH, expand=True)
+        batch = self.staging_batches[selection[0]]
+        if not batch or not batch.available_count:
+            return
+        if not messagebox.askyesno("恢复本批次",
+                                   f"将 {batch.available_count} 件文件移回原位置？\n"
+                                   f"{batch.root}\n\n原位置已有文件时会跳过该项。"):
+            return
+        self.set_busy(True)
+        self.restore_button.configure(state="disabled")
 
-        def populate():
-            rows.delete(*rows.get_children())
-            for index, batch in enumerate(batches):
-                rows.insert("", END, iid=str(index),
-                            values=(batch.created_at, batch.directory.name, batch.available_count))
-
-        def restore():
-            selection = rows.selection()
-            if self.busy or not selection:
-                return
-            batch = batches[int(selection[0])]
-            if not batch.available_count:
-                return
-            if not messagebox.askyesno("确认恢复", f"恢复此批次的 {batch.available_count} 个文件？\n"
-                                        f"{batch.directory}\n原路径有文件时会跳过该项。",
-                                        parent=window):
-                return
-            self.set_busy(True)
-            button.configure(state="disabled")
-            window.protocol("WM_DELETE_WINDOW", lambda: None)
-
-            def worker():
+        def worker():
+            try:
+                count, errors = restore_batch(batch)
+            except OSError as error:
+                count, errors = 0, [str(error)]
+            if count:
                 try:
-                    count, errors = restore_batch(batch)
-                except OSError as error:
-                    count, errors = 0, [str(error)]
-                if count:
-                    try:
-                        invalidate_scans(directory)
-                    except (OSError, sqlite3.Error, ValueError) as error:
-                        errors.append(f"扫描记录更新失败：{error}")
+                    invalidate_scans(batch.root)
+                except (OSError, sqlite3.Error, ValueError) as error:
+                    errors.append(f"扫描记录更新失败：{error}")
 
-                def finished():
-                    self.set_busy(False)
-                    if self.scan_settings is not None and self.scanned_path == directory:
-                        self.clear_results()
-                        self.draw_dashboard()
-                        self.dashboard_text.config(text="批次已处理，请重新扫描以刷新统计")
-                        self.status_label.config(text="请重新扫描")
-                        self.progress["value"] = 0
-                    report = f"已恢复 {count} 个文件"
-                    if errors:
-                        messagebox.showwarning("恢复结果", report + "\n" + "\n".join(errors[:8]),
-                                               parent=window)
-                    else:
-                        messagebox.showinfo("恢复结果", report, parent=window)
-                    window.destroy()
+            def finished():
+                self.set_busy(False)
+                if count and self.scan_settings is not None and self.scanned_path == batch.root:
+                    self.clear_results()
+                    self.draw_dashboard()
+                    self.status_label.config(text="文件已恢复，请重新扫描")
+                    self.progress["value"] = 0
+                self.refresh_staging_page()
+                report = f"已恢复 {count} 件文件。"
+                self.staging_status.set(report)
+                if errors:
+                    messagebox.showwarning("恢复结果", report + "\n" + "\n".join(errors[:8]))
 
-                self.root.after(0, finished)
+            self.root.after(0, finished)
 
-            threading.Thread(target=worker, daemon=True).start()
-
-        populate()
-        button = ttk.Button(content, text="恢复选中批次", command=restore)
-        button.pack(anchor=E)
+        threading.Thread(target=worker, daemon=True).start()
 
     def draw_dashboard(self):
         self.dashboard_totals = {kind: [0, 0, 0, 0] for kind in FILE_TYPES[1:]}
@@ -634,6 +763,7 @@ class WxCleanerApp:
 
     def update_results(self):
         self.progress["value"] = 100
+        self.results_destination.configure(text=f"暂存位置：{self.scanned_path / QUARANTINE}")
         for paths in self.duplicates.values():
             paths[:] = self.ordered_paths(paths)
         self.render_rows()
@@ -655,7 +785,7 @@ class WxCleanerApp:
         self.tree.tag_configure("duplicate", foreground="#e74c3c")
         self.tree.tag_configure("original", foreground="#27ae60")
         category = self.cleanup_type.get()
-        for digest, paths in self.duplicates.items():
+        for group_number, (digest, paths) in enumerate(self.duplicates.items(), 1):
             if self.full_account and not any(self.is_target(path) for path in paths):
                 continue
             keeper = next((path for path in paths if category not in (FILE_TYPES[0], self.file_stats[path][0])),
@@ -670,7 +800,7 @@ class WxCleanerApp:
                 tags = ("duplicate",) if status == "重复" else ("original",)
                 mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info.st_mtime))
                 item = self.tree.insert("", END, values=(
-                    len(self.rows) + 1, path, self.format_size(info.st_size), mtime, status, kind,
+                    group_number, path, self.format_size(info.st_size), mtime, status, kind,
                 ), tags=tags)
                 self.rows[item] = (digest, path)
         self.on_tree_select(None)
@@ -764,7 +894,7 @@ class WxCleanerApp:
         window = content.winfo_toplevel()
         window.grab_set()
         ttk.Label(content, text=f"待暂存 {len(selected):,} 件 · {self.format_size(size)}").pack(anchor=W)
-        ttk.Label(content, text=f"暂存位置：{destination}").pack(anchor=W, pady=5)
+        ttk.Label(content, text=f"暂存根目录：{destination}").pack(anchor=W, pady=5)
         frame = ttk.Frame(content)
         frame.pack(fill=BOTH, expand=True)
         table = ttk.Treeview(frame, columns=("kind", "path", "size"),
@@ -781,7 +911,7 @@ class WxCleanerApp:
             kind, info = self.file_stats[path]
             table.insert("", END, values=(kind, str(Path(path).relative_to(self.scanned_path)),
                                          self.format_size(info.st_size)))
-        ttk.Label(content, text="确认后文件会离开原位置。暂存批次可在「清理批次」里恢复。").pack(anchor=W, pady=6)
+        ttk.Label(content, text="每次暂存在此目录下建立一个批次。完成后可直接打开批次文件目录，或恢复到原位置。").pack(anchor=W, pady=6)
         actions = ttk.Frame(content)
         actions.pack(fill=X)
         accepted = False
@@ -856,11 +986,14 @@ class WxCleanerApp:
             self.selection_label.config(text="")
             self.set_busy(False)
             self.update_results()
-            summary = f"已移动 {len(moved)} 个文件\n{destination}"
+            if moved:
+                self.staging_last = str(destination)
+                self.show_batches()
+                self.root.after_idle(self.staging_status.set,
+                                     f"已暂存 {len(moved)} 件文件，可打开批次文件目录或恢复。")
+            summary = f"已暂存 {len(moved)} 件文件\n{destination / 'files' if moved else destination}"
             if errors:
                 messagebox.showwarning("清理结果", f"{summary}\n失败 {len(errors)} 项\n" + "\n".join(errors[:5]))
-            else:
-                messagebox.showinfo("清理完成", summary)
 
         self.root.after(0, finished)
 
