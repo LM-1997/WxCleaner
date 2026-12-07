@@ -826,7 +826,7 @@ class WxCleanerApp:
         moved = set()
         errors = []
 
-        def verify(path, digest=None):
+        def verify_metadata(path):
             if is_link(self.scanned_path):
                 raise OSError("扫描根目录已变为链接")
             current = path
@@ -837,17 +837,46 @@ class WxCleanerApp:
             info = path.stat()
             previous = self.file_stats[str(path)][1]
             fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
-            if (any(getattr(info, key) != getattr(previous, key) for key in fields)
-                    or (digest is not None and calculate_hash(path) != digest)):
+            if any(getattr(info, key) != getattr(previous, key) for key in fields):
                 raise OSError(f"文件已变化：{path}")
 
+        def verify_content(path, digest):
+            verify_metadata(path)
+            if calculate_hash(path) != digest:
+                raise OSError(f"文件已变化：{path}")
+            verify_metadata(path)
+
+        total = sum(len(targets) for _, targets in groups.values())
+        processed = 0
+        last_update = 0
+        action = "直接删除" if direct else "移到回收站"
+
+        def show_progress(count):
+            self.progress["value"] = count / total * 100 if total else 0
+            self.status_label.config(text=f"校验并{action} · 已处理 {count:,} / {total:,} 件")
+
+        def record_progress(count):
+            nonlocal last_update
+            now = time.monotonic()
+            if count == total or now - last_update >= 0.15:
+                self.root.after(0, show_progress, count)
+                last_update = now
+
+        record_progress(0)
         for digest, (paths, targets) in groups.items():
             keeper = Path(next(path for path in self.ordered_paths(paths) if path not in targets))
+            try:
+                verify_content(keeper, digest)
+            except OSError as error:
+                errors.append(f"跳过 {len(targets)} 件，无法校验保留副本：{error}")
+                processed += len(targets)
+                record_progress(processed)
+                continue
             for source in sorted(targets):
                 path = Path(source)
                 try:
-                    verify(keeper, digest)
-                    verify(path, digest)
+                    verify_content(path, digest)
+                    verify_metadata(keeper)
                     if direct:
                         path.unlink()
                     else:
@@ -855,6 +884,8 @@ class WxCleanerApp:
                     moved.add(source)
                 except OSError as error:
                     errors.append(str(error))
+                processed += 1
+                record_progress(processed)
 
         if moved:
             try:
@@ -879,7 +910,8 @@ class WxCleanerApp:
             summary = f"{action} {len(moved)} 件文件。"
             self.status_label.config(text=summary)
             if errors:
-                messagebox.showwarning("删除结果", f"{summary}\n失败 {len(errors)} 项\n" + "\n".join(errors[:5]))
+                messagebox.showwarning("删除结果", f"{summary}\n未删除 {total - len(moved)} 件\n"
+                                       + "\n".join(errors[:5]))
 
         self.root.after(0, finished)
 
