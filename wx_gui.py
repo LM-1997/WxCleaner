@@ -7,9 +7,9 @@ import os
 import sys
 import time
 from pathlib import Path
-from uuid import uuid4
+from cleanup_batches import create_batch, list_batches, restore_batch
 from scanner import calculate_hash, scan_media
-from wechat_scope import MONTH, FILE_TYPES, QUARANTINE, discover_accounts, is_link
+from wechat_scope import MONTH, FILE_TYPES, QUARANTINE, discover_accounts, is_link, month_for
 from platform_utils import (
     get_platform_font,
     open_in_file_manager,
@@ -64,6 +64,10 @@ class WxCleanerApp:
         self.rows = {}
         self.busy = False
         self.setup_ui()
+        self.full_account = False
+        self.scan_month = ""
+        self.cache_stats = {}
+        self.scan_settings = None
         self.scan_path.trace_add("write", self.refresh_accounts)
         self.refresh_accounts()
 
@@ -97,6 +101,13 @@ class WxCleanerApp:
         self.month = ttk.Entry(filters, width=12)
         self.month.pack(side=LEFT, padx=6)
         ttk.Label(filters, text="YYYY-MM，留空扫描全部").pack(side=LEFT)
+        options = ttk.Frame(main_frame)
+        options.pack(fill=X, pady=(0, 10))
+        self.cross_month = tk.BooleanVar()
+        ttk.Checkbutton(options, text="全账号查重，仅移动指定月份",
+                        variable=self.cross_month).pack(side=LEFT)
+        ttk.Button(options, text="清理批次", command=self.show_batches).pack(side=RIGHT)
+        ttk.Button(options, text="月度看板", command=self.show_monthly).pack(side=RIGHT, padx=6)
 
         dashboard = ttk.Labelframe(main_frame, text="存储看板（橙色为冗余副本，数值为冗余量 / 总量）", padding=10)
         dashboard.pack(fill=X, pady=(0, 10))
@@ -207,6 +218,24 @@ class WxCleanerApp:
         self.busy = busy
         self.scan_button.configure(state="disabled" if busy else "normal")
 
+    def current_settings(self):
+        return (self.scan_path.get().strip(), self.account_box.get(),
+                self.category_box.get(), self.month.get().strip(), self.cross_month.get())
+
+    def clear_results(self):
+        self.duplicates.clear()
+        self.file_stats.clear()
+        self.rows.clear()
+        self.tree.delete(*self.tree.get_children())
+        self.selection_label.config(text="")
+
+    def is_target(self, path):
+        return not self.full_account or month_for(path, self.scanned_path) == self.scan_month
+
+    def ordered_paths(self, paths):
+        return sorted(paths, key=lambda path: (self.full_account and self.is_target(path),
+                                               len(path), path))
+
     def start_scan_thread(self):
         if self.busy:
             return
@@ -232,25 +261,28 @@ class WxCleanerApp:
         if month and not MONTH.fullmatch(month):
             messagebox.showwarning("扫描设置", "日期文件夹应使用 YYYY-MM 格式")
             return
+        if self.cross_month.get() and (not month or not self.accounts):
+            messagebox.showwarning("扫描设置", "跨月查重需要选择微信账号并填写目标月份")
+            return
         self.scanned_path = Path(self.accounts.get(account, path)).absolute()
+        self.scan_settings = self.current_settings()
+        self.full_account = self.cross_month.get()
+        self.scan_month = month
         self.scope_label = f"{account} / {self.category_box.get()} / {month or '全部月份'}"
+        if self.full_account:
+            self.scope_label = f"{account} / {self.category_box.get()} / 全账号扫描，仅移动 {month}"
         self.set_busy(True)
-        self.duplicates.clear()
-        self.file_stats.clear()
-        self.rows.clear()
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        self.selection_label.config(text="")
+        self.clear_results()
         self.dashboard_text.config(text="正在扫描…")
         self.draw_dashboard()
         self.progress["value"] = 0
         threading.Thread(
             target=self.run_scan,
-            args=(self.scanned_path, self.category_box.get(), month),
+            args=(self.scanned_path, self.category_box.get(), month, self.full_account),
             daemon=True,
         ).start()
 
-    def run_scan(self, path, category, month):
+    def run_scan(self, path, category, month, full_account):
         def progress_callback(current, total, status_text):
             def update():
                 self.status_label.config(text=status_text)
@@ -258,7 +290,11 @@ class WxCleanerApp:
             self.root.after(0, update)
 
         try:
-            duplicates, file_stats = scan_media(path, category, month, progress_callback)
+            cache_stats = {}
+            duplicates, file_stats = scan_media(
+                path, category, month, progress_callback, all_months=full_account,
+                cache_stats=cache_stats,
+            )
         except Exception as error:
             def failed(reason=str(error)):
                 self.set_busy(False)
@@ -271,6 +307,7 @@ class WxCleanerApp:
         def finished():
             self.duplicates = duplicates
             self.file_stats = file_stats
+            self.cache_stats = cache_stats
             self.set_busy(False)
             self.update_results()
 
@@ -282,6 +319,152 @@ class WxCleanerApp:
             if size < 1024 or unit == "TB":
                 return f"{size:.2f} {unit}"
             size /= 1024
+
+    def show_monthly(self):
+        if self.busy or not self.file_stats:
+            messagebox.showinfo("月度看板", "请先完成扫描")
+            return
+        monthly = {}
+        for path, (_, info) in self.file_stats.items():
+            month = month_for(path, self.scanned_path) or "无月份"
+            monthly.setdefault(month, [0, 0, 0])
+            monthly[month][0] += 1
+            monthly[month][1] += info.st_size
+        for paths in self.duplicates.values():
+            for path in paths[1:]:
+                month = month_for(path, self.scanned_path) or "无月份"
+                monthly[month][2] += self.file_stats[path][1].st_size
+
+        window = self.result_window("月度看板", self.scope_label, "900x550")
+        ttk.Label(window, text="橙色为冗余量，蓝色为总量").pack(anchor=W)
+        order = ttk.Combobox(window, state="readonly", values=("按月份", "按总量", "按冗余量"))
+        order.current(0)
+        order.pack(anchor=W, pady=6)
+        frame = ttk.Frame(window)
+        frame.pack(fill=BOTH, expand=True)
+        chart = tk.Canvas(frame, highlightthickness=0, background=ttk.Style().colors.bg)
+        scrollbar = ttk.Scrollbar(frame, orient=VERTICAL, command=chart.yview)
+        scrollbar.pack(side=RIGHT, fill=Y)
+        chart.configure(yscrollcommand=scrollbar.set)
+        chart.pack(side=LEFT, fill=BOTH, expand=True)
+
+        def draw(_event=None):
+            chart.delete("all")
+            order_index = order.current()
+            if order_index == 0:
+                rows = sorted(monthly, key=lambda month: (month == "无月份", month))
+            else:
+                rows = sorted(monthly, key=lambda month: (-monthly[month][order_index], month))
+            maximum = max(data[1] for data in monthly.values()) or 1
+            bar_width = max(1, chart.winfo_width() - 335)
+            colors = ttk.Style().colors
+            for index, month in enumerate(rows):
+                count, total, redundant = monthly[month]
+                y = index * 30 + 10
+                chart.create_text(0, y + 7, text=month, anchor=W, fill=colors.fg)
+                for size, color in ((total, colors.info), (redundant, colors.warning)):
+                    if size:
+                        chart.create_rectangle(85, y, 85 + bar_width * size / maximum,
+                                               y + 15, fill=color, width=0)
+                label = f"{count:,} 件 · {self.format_size(redundant)} / {self.format_size(total)}"
+                chart.create_text(95 + bar_width, y + 7, text=label, anchor=W, fill=colors.fg)
+            chart.configure(scrollregion=(0, 0, chart.winfo_width(), len(rows) * 30 + 12))
+
+        order.bind("<<ComboboxSelected>>", draw)
+        chart.bind("<Configure>", draw)
+
+    def result_window(self, title, scope, geometry):
+        window = tk.Toplevel(self.root)
+        window.title(title)
+        window.geometry(geometry)
+        window.transient(self.root)
+        content = ttk.Frame(window, padding=12)
+        content.pack(fill=BOTH, expand=True)
+        ttk.Label(content, text=scope).pack(anchor=W, pady=(0, 8))
+        return content
+
+    def show_batches(self):
+        if self.busy:
+            return
+        path, account, *_ = self.current_settings()
+        if not path or self.account_error or (self.accounts and account not in self.accounts):
+            messagebox.showinfo("清理批次", "请先选择有效的目录和账号")
+            return
+        directory = Path(self.accounts.get(account, path)).absolute()
+        try:
+            batches = list_batches(directory)
+        except OSError as error:
+            messagebox.showerror("清理批次", str(error))
+            return
+        if not batches:
+            messagebox.showinfo("清理批次", "没有带记录的清理批次。旧批次可按暂存目录结构手动恢复。")
+            return
+        content = self.result_window("清理批次", str(directory), "710x370")
+        window = content.winfo_toplevel()
+        window.grab_set()
+        table = ttk.Frame(content)
+        table.pack(fill=BOTH, expand=True, pady=(0, 8))
+        rows = ttk.Treeview(table, columns=("date", "batch", "count"),
+                            show="headings", selectmode="browse")
+        scrollbar = ttk.Scrollbar(table, orient=VERTICAL, command=rows.yview)
+        scrollbar.pack(side=RIGHT, fill=Y)
+        rows.configure(yscrollcommand=scrollbar.set)
+        for column, label, width in (("date", "时间", 150), ("batch", "批次", 300),
+                                     ("count", "待恢复文件", 105)):
+            rows.heading(column, text=label)
+            rows.column(column, width=width)
+        rows.pack(side=LEFT, fill=BOTH, expand=True)
+
+        def populate():
+            rows.delete(*rows.get_children())
+            for index, batch in enumerate(batches):
+                rows.insert("", END, iid=str(index),
+                            values=(batch.created_at, batch.directory.name, batch.available_count))
+
+        def restore():
+            selection = rows.selection()
+            if self.busy or not selection:
+                return
+            batch = batches[int(selection[0])]
+            if not batch.available_count:
+                return
+            if not messagebox.askyesno("确认恢复", f"恢复此批次的 {batch.available_count} 个文件？\n"
+                                        f"{batch.directory}\n原路径有文件时会跳过该项。",
+                                        parent=window):
+                return
+            self.set_busy(True)
+            button.configure(state="disabled")
+            window.protocol("WM_DELETE_WINDOW", lambda: None)
+
+            def worker():
+                try:
+                    count, errors = restore_batch(batch)
+                except OSError as error:
+                    count, errors = 0, [str(error)]
+
+                def finished():
+                    self.set_busy(False)
+                    if self.scan_settings is not None and self.scanned_path == directory:
+                        self.clear_results()
+                        self.draw_dashboard()
+                        self.dashboard_text.config(text="批次已处理，请重新扫描以刷新统计")
+                        self.status_label.config(text="请重新扫描")
+                        self.progress["value"] = 0
+                    report = f"已恢复 {count} 个文件"
+                    if errors:
+                        messagebox.showwarning("恢复结果", report + "\n" + "\n".join(errors[:8]),
+                                               parent=window)
+                    else:
+                        messagebox.showinfo("恢复结果", report, parent=window)
+                    window.destroy()
+
+                self.root.after(0, finished)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        populate()
+        button = ttk.Button(content, text="恢复选中批次", command=restore)
+        button.pack(anchor=E)
 
     def draw_dashboard(self, _event=None):
         self.chart.delete("all")
@@ -325,13 +508,15 @@ class WxCleanerApp:
         self.tree.tag_configure("duplicate", foreground="#e74c3c") # 浅红色
         self.tree.tag_configure("original", foreground="#27ae60")  # 浅绿色
         
-        total_groups = len(self.duplicates)
-        total_files = sum(len(p) for p in self.duplicates.values())
+        total_groups = 0
         
         count = 1
         for h, paths in self.duplicates.items():
             # 策略：保留路径最短的文件
-            paths.sort(key=lambda path: (len(path), path))
+            paths[:] = self.ordered_paths(paths)
+            if self.full_account and not any(self.is_target(path) for path in paths):
+                continue
+            total_groups += 1
             
             for i, p in enumerate(paths):
                 try:
@@ -345,6 +530,8 @@ class WxCleanerApp:
                 
                 status = "保留" if i == 0 else "重复"
                 tags = ("original",) if i == 0 else ("duplicate",)
+                if not self.is_target(p):
+                    status, tags = "月外保留", ("original",)
                 
                 item = self.tree.insert("", tk.END, values=(count, p, size_str, mtime_str, status), tags=tags)
                 self.rows[item] = (h, p)
@@ -353,7 +540,10 @@ class WxCleanerApp:
         self.draw_dashboard()
         if not self.file_stats:
             self.dashboard_text.config(text=f"{self.scope_label} · 没有符合条件的文件")
-        self.status_label.config(text=f"完成！找到 {total_groups} 组重复，共 {total_files} 个文件", bootstyle="success")
+        hits = self.cache_stats.get("hits", 0)
+        misses = self.cache_stats.get("misses", 0)
+        self.status_label.config(text=f"完成 · {total_groups} 组 · 缓存命中 {hits} · 新计算 {misses}",
+                                 bootstyle="success")
 
     def on_tree_select(self, event):
         selected_items = self.tree.selection()
@@ -400,6 +590,8 @@ class WxCleanerApp:
 
     def unmark_item(self):
         for item in self.tree.selection():
+            if not self.is_target(self.rows[item][1]):
+                continue
             vals = list(self.tree.item(item)['values'])
             vals[4] = "保留"
             self.tree.item(item, values=vals, tags=("original",))
@@ -407,6 +599,8 @@ class WxCleanerApp:
 
     def mark_item(self):
         for item in self.tree.selection():
+            if not self.is_target(self.rows[item][1]):
+                continue
             vals = list(self.tree.item(item)['values'])
             vals[4] = "重复"
             self.tree.item(item, values=vals, tags=("duplicate",))
@@ -429,6 +623,12 @@ class WxCleanerApp:
         if not selected:
             messagebox.showinfo("清理", "请先选择要移动的文件")
             return
+        if self.current_settings() != self.scan_settings:
+            messagebox.showwarning("清理", "扫描设置已改变，请重新扫描后再移动")
+            return
+        if any(not self.is_target(path) for path in selected):
+            messagebox.showwarning("清理", "选中项包含指定月份外的文件，请调整选择")
+            return
         groups = {
             digest: (list(paths), selected.intersection(paths))
             for digest, paths in self.duplicates.items()
@@ -437,19 +637,19 @@ class WxCleanerApp:
         if any(len(paths) == len(targets) for paths, targets in groups.values()):
             messagebox.showwarning("清理", "每组重复文件至少保留一份，请调整选择")
             return
-        destination = self.scanned_path / QUARANTINE / uuid4().hex
+        destination = self.scanned_path / QUARANTINE
         if not messagebox.askyesno("确认移动", f"将 {len(selected)} 个选中文件移到以下目录？"
                                    f"\n扫描范围：{self.scope_label}\n\n{destination}\n\n文件在原路径将无法打开。"):
             return
         self.set_busy(True)
         self.status_label.config(text="正在校验并移动文件…")
-        threading.Thread(target=self.move_selected, args=(groups, destination), daemon=True).start()
+        threading.Thread(target=self.move_selected, args=(groups,), daemon=True).start()
 
-    def move_selected(self, groups, destination):
+    def move_selected(self, groups):
         moved = set()
         errors = []
 
-        def verify(path, digest):
+        def verify(path, digest=None):
             if is_link(self.scanned_path):
                 raise OSError("扫描根目录已变为链接")
             current = path
@@ -461,29 +661,27 @@ class WxCleanerApp:
             previous = self.file_stats[str(path)][1]
             fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
             if (any(getattr(info, key) != getattr(previous, key) for key in fields)
-                    or calculate_hash(path) != digest):
+                    or (digest is not None and calculate_hash(path) != digest)):
                 raise OSError(f"文件已变化：{path}")
 
         try:
-            destination.parent.mkdir(exist_ok=True)
-            if is_link(destination.parent):
-                raise OSError("待删除目录是链接")
-            destination.mkdir()
+            batch = create_batch(self.scanned_path, {
+                source: digest for digest, (_, targets) in groups.items()
+                for source in sorted(targets)
+            })
+            destination = batch.directory
         except OSError as error:
             errors.append(str(error))
+            destination = self.scanned_path / QUARANTINE
 
         for digest, (paths, targets) in groups.items() if not errors else ():
-            keeper = Path(next(path for path in paths if path not in targets))
+            keeper = Path(next(path for path in self.ordered_paths(paths) if path not in targets))
             for source in sorted(targets):
                 path = Path(source)
                 try:
-                    if destination.parent.exists() and is_link(destination.parent):
-                        raise OSError("待删除目录是链接")
                     verify(keeper, digest)
-                    verify(path, digest)
-                    target = destination / path.relative_to(self.scanned_path)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    path.rename(target)
+                    verify(path)
+                    batch.move(path)
                     moved.add(source)
                 except OSError as error:
                     errors.append(str(error))

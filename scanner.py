@@ -1,8 +1,8 @@
 import os
 import hashlib
-from pathlib import Path
 from wechat_scope import FILE_TYPES, media_files
 from collections import defaultdict
+from hash_cache import HashCache
 
 def calculate_hash(file_path, block_size=65536, partial=False):
     """
@@ -33,14 +33,16 @@ def find_duplicates(scan_path, progress_callback=None):
     return scan_media(scan_path, progress_callback=progress_callback)[0]
 
 
-def scan_media(scan_path, category=FILE_TYPES[0], month="", progress_callback=None):
+def scan_media(scan_path, category=FILE_TYPES[0], month="", progress_callback=None, *,
+               all_months=False, cache_path=None, cache_stats=None):
     if progress_callback:
         progress_callback(0, 0, "正在统计文件总数...")
 
     size_groups = defaultdict(list)
     file_stats = {}
     seen = set()
-    for path, kind, info in media_files(scan_path, category, month):
+    scan_month = "" if all_months else month
+    for path, kind, info in media_files(scan_path, category, scan_month):
         identity = (info.st_dev, info.st_ino)
         if info.st_ino and identity in seen:
             continue
@@ -52,54 +54,34 @@ def scan_media(scan_path, category=FILE_TYPES[0], month="", progress_callback=No
 
     total_files = len(file_stats)
 
-    # 2. 对大小相同的文件，计算头部哈希 (Partial Hash)
-    # 此时进度条可以跳过一部分，或者重新映射。
-    # 为了简化，我们假设"筛选"占进度的50%，"哈希"占50%。
-    # 或者，我们只在重头戏（计算哈希）时更新剩余的进度。
-    
-    # 这里我们采用一个简单策略：
-    # 第一阶段(Walk)完成后，进度设为 50%
-    # 第二阶段(Hash)处理剩下的 50%
-    
-    potential_duplicates_count = sum(len(paths) for paths in size_groups.values() if len(paths) > 1)
-    current_hash_processed = 0
-    
-    partial_hash_groups = defaultdict(list)
-    for size, paths in size_groups.items():
-        if len(paths) < 2:
-            continue
-        for path in paths:
-            h = calculate_hash(path, partial=True)
-            if h:
-                partial_hash_groups[(size, h)].append(path)
-            
-            current_hash_processed += 1
-            if progress_callback and current_hash_processed % 10 == 0:
-                 # 映射到 50% - 75% 区间
-                 p = 0.5 * total_files + 0.25 * total_files * (current_hash_processed / potential_duplicates_count)
-                 progress_callback(p, total_files, "正在计算头部哈希...")
+    def hash_groups(groups, cache, partial, initial, status):
+        candidates = [paths for paths in groups.values() if len(paths) > 1]
+        total = sum(map(len, candidates))
+        processed = 0
+        matches = defaultdict(list)
+        if progress_callback:
+            progress_callback(initial * total_files, total_files, status)
+        for paths in candidates:
+            for path in paths:
+                info = file_stats[path][1]
+                digest = cache.hash(path, info, partial, calculate_hash)
+                if digest:
+                    key = (info.st_size, digest) if partial else digest
+                    matches[key].append(path)
+                processed += 1
+                if progress_callback and (processed % 10 == 0 or processed == total):
+                    progress_callback((initial + 0.25 * processed / total) * total_files,
+                                      total_files, status)
+        return matches
 
-    # 3. 对头部哈希相同的文件，计算全量哈希 (Full Hash)
-    potential_full_hash_count = sum(len(paths) for paths in partial_hash_groups.values() if len(paths) > 1)
-    current_full_hash_processed = 0
-    
-    duplicates = defaultdict(list)
-    for (size, phash), paths in partial_hash_groups.items():
-        if len(paths) < 2:
-            continue
-        for path in paths:
-            h = calculate_hash(path, partial=False)
-            if h:
-                duplicates[h].append(path)
-            
-            current_full_hash_processed += 1
-            if progress_callback:
-                # 映射到 75% - 100% 区间
-                p = 0.75 * total_files + 0.25 * total_files * (current_full_hash_processed / potential_full_hash_count)
-                progress_callback(p, total_files, "正在进行全量校验...")
+    with HashCache(cache_path) as cache:
+        partial_matches = hash_groups(size_groups, cache, True, 0.5, "正在计算头部哈希...")
+        full_matches = hash_groups(partial_matches, cache, False, 0.75, "正在进行全量校验...")
 
-    # 4. 过滤掉没有重复的文件
-    return {h: paths for h, paths in duplicates.items() if len(paths) > 1}, file_stats
+    if cache_stats is not None:
+        cache_stats.update(hits=cache.hits, misses=cache.misses)
+    return {digest: paths for digest, paths in full_matches.items() if len(paths) > 1}, file_stats
+
 
 if __name__ == "__main__":
     # 简单测试逻辑

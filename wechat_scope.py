@@ -81,8 +81,7 @@ def media_files(account, category, month):
             kind = media_type(path, account, scoped)
             if kind is None or category not in (FILE_TYPES[0], kind):
                 continue
-            if month and not any(MONTH.fullmatch(part) and month == part
-                                 for part in base.relative_to(account).parts):
+            if month and month_for(path, account) != month:
                 continue
             try:
                 info = path.lstat()
@@ -90,3 +89,8 @@ def media_files(account, category, month):
                     yield path, kind, info
             except OSError:
                 continue
+
+
+def month_for(path, account):
+    directories = Path(path).relative_to(account).parts[:-1]
+    return next((part for part in directories if MONTH.fullmatch(part)), None)
