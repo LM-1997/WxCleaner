@@ -4,11 +4,13 @@ import ttkbootstrap as ttk
 from ttkbootstrap.constants import *
 import threading
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
 from cleanup_batches import create_batch, list_batches, restore_batch
 from scanner import calculate_hash, scan_media
+from scan_history import invalidate_scans, list_scans, load_scan, save_scan
 from wechat_scope import MONTH, FILE_TYPES, QUARANTINE, discover_accounts, is_link, month_for
 from platform_utils import (
     get_platform_font,
@@ -62,6 +64,9 @@ class WxCleanerApp:
         self.accounts = {}
         self.account_error = None
         self.rows = {}
+        self.marks = {}
+        self.snapshot_stale = False
+        self.snapshot_time = ""
         self.busy = False
         self.setup_ui()
         self.full_account = False
@@ -107,26 +112,42 @@ class WxCleanerApp:
         ttk.Checkbutton(options, text="全账号查重，仅移动指定月份",
                         variable=self.cross_month).pack(side=LEFT)
         ttk.Button(options, text="清理批次", command=self.show_batches).pack(side=RIGHT)
+        ttk.Button(options, text="扫描记录", command=self.show_scans).pack(side=RIGHT, padx=6)
         ttk.Button(options, text="月度看板", command=self.show_monthly).pack(side=RIGHT, padx=6)
 
-        dashboard = ttk.Labelframe(main_frame, text="存储看板（橙色为冗余副本，数值为冗余量 / 总量）", padding=10)
+        dashboard = ttk.Labelframe(main_frame, text="存储看板", padding=10)
         dashboard.pack(fill=X, pady=(0, 10))
         self.dashboard_text = ttk.Label(dashboard, text="扫描完成后显示当前范围的统计")
         self.dashboard_text.pack(anchor=W)
-        self.chart = tk.Canvas(dashboard, height=115, highlightthickness=0, background=ttk.Style().colors.bg)
+        self.dashboard_totals = {}
+        controls = ttk.Frame(dashboard)
+        controls.pack(fill=X, pady=(6, 2))
+        ttk.Label(controls, text="圆环图范围").pack(side=LEFT)
+        self.chart_type = ttk.Combobox(controls, state="readonly", values=FILE_TYPES, width=14)
+        self.chart_type.set(FILE_TYPES[0])
+        self.chart_type.pack(side=LEFT, padx=6)
+        self.chart_type.bind("<<ComboboxSelected>>", self.render_dashboard)
+        self.chart = tk.Canvas(dashboard, height=120, highlightthickness=0, background=ttk.Style().colors.bg)
         self.chart.pack(fill=X)
-        self.chart.bind("<Configure>", self.draw_dashboard)
+        self.chart.bind("<Configure>", self.render_dashboard)
         
         # --- 中间列表区域 ---
         list_frame = ttk.Labelframe(main_frame, text="重复文件列表 (红色标记为建议清理项)", padding="10")
         list_frame.pack(fill=BOTH, expand=YES)
+        cleanup_filters = ttk.Frame(list_frame)
+        cleanup_filters.pack(fill=X, pady=(0, 6))
+        ttk.Label(cleanup_filters, text="清理类型").pack(side=LEFT)
+        self.cleanup_type = ttk.Combobox(cleanup_filters, state="readonly", values=FILE_TYPES, width=14)
+        self.cleanup_type.current(0)
+        self.cleanup_type.pack(side=LEFT, padx=8)
+        self.cleanup_type.bind("<<ComboboxSelected>>", self.render_rows)
         
         # 滚动条容器
         tree_scroll = ttk.Scrollbar(list_frame, bootstyle="round")
         tree_scroll.pack(side=RIGHT, fill=Y)
         
         # 列定义
-        columns = ("num", "path", "size", "mtime", "status")
+        columns = ("num", "path", "size", "mtime", "status", "kind")
         self.tree = ttk.Treeview(
             list_frame, 
             columns=columns, 
@@ -143,13 +164,15 @@ class WxCleanerApp:
         self.tree.heading("size", text="大小", command=lambda: self.sort_column("size", False))
         self.tree.heading("mtime", text="修改时间", command=lambda: self.sort_column("mtime", False))
         self.tree.heading("status", text="状态", command=lambda: self.sort_column("status", False))
+        self.tree.heading("kind", text="目录类型", command=lambda: self.sort_column("kind", False))
         
         # 列宽设置
         self.tree.column("num", width=70, anchor=CENTER, stretch=False)
-        self.tree.column("path", width=500, anchor=W)
+        self.tree.column("path", width=450, anchor=W)
         self.tree.column("size", width=120, anchor=E)
         self.tree.column("mtime", width=180, anchor=CENTER)
         self.tree.column("status", width=100, anchor=CENTER)
+        self.tree.column("kind", width=90, anchor=CENTER, stretch=False)
         
         self.tree.pack(fill=BOTH, expand=YES)
         
@@ -186,8 +209,8 @@ class WxCleanerApp:
         btn_frame = ttk.Frame(info_frame)
         btn_frame.pack(side=RIGHT)
         
-        ttk.Button(btn_frame, text="全选重复项", command=self.select_all_duplicates, bootstyle="warning-outline").pack(side=LEFT, padx=5)
-        ttk.Button(btn_frame, text="移至待删除", command=self.delete_selected, bootstyle="danger").pack(side=LEFT, padx=5)
+        ttk.Button(btn_frame, text="选择当前类型的建议项", command=self.select_all_duplicates, bootstyle="warning-outline").pack(side=LEFT, padx=5)
+        ttk.Button(btn_frame, text="预览并暂存", command=self.delete_selected, bootstyle="danger").pack(side=LEFT, padx=5)
 
     def browse_folder(self):
         path = filedialog.askdirectory()
@@ -226,6 +249,7 @@ class WxCleanerApp:
         self.duplicates.clear()
         self.file_stats.clear()
         self.rows.clear()
+        self.marks.clear()
         self.tree.delete(*self.tree.get_children())
         self.selection_label.config(text="")
 
@@ -267,6 +291,9 @@ class WxCleanerApp:
         self.scanned_path = Path(self.accounts.get(account, path)).absolute()
         self.scan_settings = self.current_settings()
         self.full_account = self.cross_month.get()
+        self.snapshot_stale = False
+        self.snapshot_time = ""
+        self.cleanup_type.current(0)
         self.scan_month = month
         self.scope_label = f"{account} / {self.category_box.get()} / {month or '全部月份'}"
         if self.full_account:
@@ -304,14 +331,96 @@ class WxCleanerApp:
             self.root.after(0, failed)
             return
 
+        history_error = None
+        try:
+            save_scan(path, category, month, full_account, duplicates, file_stats)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            history_error = str(error)
+
         def finished():
             self.duplicates = duplicates
             self.file_stats = file_stats
             self.cache_stats = cache_stats
             self.set_busy(False)
             self.update_results()
+            if history_error:
+                messagebox.showwarning("扫描记录保存失败", history_error)
 
         self.root.after(0, finished)
+
+    def show_scans(self):
+        if self.busy:
+            return
+        path, account, *_ = self.current_settings()
+        if not path or self.account_error or (self.accounts and account not in self.accounts):
+            messagebox.showinfo("扫描记录", "请先选择有效的目录和账号")
+            return
+        directory = Path(self.accounts.get(account, path)).absolute()
+        try:
+            records = list_scans(directory)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            messagebox.showerror("扫描记录", str(error))
+            return
+        if not records:
+            messagebox.showinfo("扫描记录", "该目录尚无扫描记录")
+            return
+
+        content = self.result_window("扫描记录", str(directory), "800x410")
+        window = content.winfo_toplevel()
+        window.grab_set()
+        table = ttk.Treeview(content, columns=("time", "type", "month", "count", "status"),
+                             show="headings", selectmode="browse")
+        for name, title, width in (("time", "扫描时间", 220), ("type", "附件类型", 90),
+                                   ("month", "范围", 200), ("count", "文件数", 80),
+                                   ("status", "状态", 100)):
+            table.heading(name, text=title)
+            table.column(name, width=width)
+        for index, record in enumerate(records):
+            scope = (f"全账号，仅移动 {record.month}" if record.full_account
+                     else record.month or "全部月份")
+            table.insert("", END, iid=str(index), values=(
+                record.created_at, record.category, scope, record.file_count,
+                "仅供查看" if record.stale else "可打开",
+            ))
+        scrollbar = ttk.Scrollbar(content, command=table.yview)
+        scrollbar.pack(side=RIGHT, fill=Y)
+        table.configure(yscrollcommand=scrollbar.set)
+        table.pack(fill=BOTH, expand=True)
+        table.selection_set("0")
+        ttk.Label(content, text="记录反映扫描时的状态。移动前会核验文件内容。").pack(anchor=W, pady=6)
+
+        def open_record(_event=None):
+            selected = table.selection()
+            if not selected:
+                return
+            record = records[int(selected[0])]
+            try:
+                duplicates, file_stats = load_scan(directory, record.id)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                messagebox.showerror("打开扫描记录", str(error), parent=window)
+                return
+            self.clear_results()
+            self.scanned_path = directory
+            self.category_box.set(record.category)
+            self.month.delete(0, END)
+            self.month.insert(0, record.month)
+            self.cross_month.set(record.full_account)
+            self.scan_settings = self.current_settings()
+            self.full_account = record.full_account
+            self.scan_month = record.month
+            self.snapshot_time = str(record.created_at)
+            self.snapshot_stale = record.stale
+            self.cleanup_type.current(0)
+            self.cache_stats = {}
+            scope = (f"全账号扫描，仅移动 {record.month}" if record.full_account
+                     else record.month or "全部月份")
+            self.scope_label = f"{account} / {record.category} / {scope}"
+            self.duplicates, self.file_stats = duplicates, file_stats
+            self.update_results()
+            window.destroy()
+
+        table.bind("<Double-1>", open_record)
+        ttk.Button(content, text="打开选中记录", command=open_record).pack(anchor=E)
 
     @staticmethod
     def format_size(size):
@@ -441,6 +550,11 @@ class WxCleanerApp:
                     count, errors = restore_batch(batch)
                 except OSError as error:
                     count, errors = 0, [str(error)]
+                if count:
+                    try:
+                        invalidate_scans(directory)
+                    except (OSError, sqlite3.Error, ValueError) as error:
+                        errors.append(f"扫描记录更新失败：{error}")
 
                 def finished():
                     self.set_busy(False)
@@ -466,110 +580,105 @@ class WxCleanerApp:
         button = ttk.Button(content, text="恢复选中批次", command=restore)
         button.pack(anchor=E)
 
-    def draw_dashboard(self, _event=None):
+    def draw_dashboard(self):
+        self.dashboard_totals = {kind: [0, 0, 0, 0] for kind in FILE_TYPES[1:]}
+        for kind, info in self.file_stats.values():
+            counts = self.dashboard_totals[kind]
+            counts[0] += info.st_size
+            counts[1] += 1
+        for paths in self.duplicates.values():
+            for path in self.ordered_paths(paths)[1:]:
+                kind, info = self.file_stats[path]
+                counts = self.dashboard_totals[kind]
+                counts[2] += info.st_size
+                counts[3] += 1
+        self.dashboard_totals[FILE_TYPES[0]] = tuple(map(sum, zip(*self.dashboard_totals.values())))
+        if self.file_stats:
+            total, count, extra, extra_count = self.dashboard_totals[FILE_TYPES[0]]
+            self.dashboard_text.config(text=(
+                f"{self.scope_label} · 总冗余 "
+                f"{self.format_size(extra)} / {self.format_size(total)}（{extra / total if total else 0:.1%}）"
+                f" · {extra_count:,} / {count:,} 件（{extra_count / count:.1%}）"
+            ))
+        self.render_dashboard()
+
+    def render_dashboard(self, _event=None):
         self.chart.delete("all")
         if not self.file_stats:
             return
-        totals = {kind: 0 for kind in FILE_TYPES[1:]}
-        extras = totals.copy()
-        for kind, info in self.file_stats.values():
-            totals[kind] += info.st_size
-        for paths in self.duplicates.values():
-            for path in paths[1:]:
-                kind, info = self.file_stats[path]
-                extras[kind] += info.st_size
-        total = sum(totals.values())
-        extra = sum(extras.values())
+        kind = self.chart_type.get()
+        total, count, extra, extra_count = self.dashboard_totals.get(kind, (0, 0, 0, 0))
         ratio = extra / total if total else 0
-        extra_count = sum(len(paths) - 1 for paths in self.duplicates.values())
-        count_ratio = extra_count / len(self.file_stats)
-        self.dashboard_text.config(text=(
-            f"{self.scope_label} · {len(self.file_stats):,} 个文件 · {self.format_size(total)}"
-            f" · 冗余 {extra_count:,} 件（{count_ratio:.1%}） / {self.format_size(extra)}（{ratio:.1%}）"
-        ))
         colors = ttk.Style().colors
         self.chart.configure(background=colors.bg)
-        width = max(1, self.chart.winfo_width() - 245)
-        maximum = max(totals.values()) or 1
-        for index, (kind, size) in enumerate(totals.items()):
-            y = 5 + index * 22
-            self.chart.create_text(0, y + 7, text=kind, fill=colors.fg, anchor="w")
-            end = 45 + width * size / maximum
-            self.chart.create_rectangle(45, y, end, y + 14, fill=colors.info, width=0)
-            self.chart.create_rectangle(45, y, 45 + width * extras[kind] / maximum,
-                                        y + 14, fill=colors.warning, width=0)
-            self.chart.create_text(52 + width, y + 7, fill=colors.fg, anchor="w",
-                                   text=f"{self.format_size(extras[kind])} / {self.format_size(size)}")
-        self.chart.configure(height=115)
+        outer = (6, 6, 112, 112)
+        self.chart.create_oval(*outer, fill=colors.info if count else colors.border, outline="")
+        if ratio >= 1:
+            self.chart.create_oval(*outer, fill=colors.warning, outline="")
+        elif ratio > 0:
+            self.chart.create_arc(*outer, start=90, extent=-360 * ratio, fill=colors.warning, outline="")
+        self.chart.create_oval(24, 24, 94, 94, fill=colors.bg, outline="")
+        self.chart.create_text(59, 59, text=f"{ratio:.1%}" if total else "—",
+                               fill=colors.fg, font=self.ui_font_bold)
+        self.chart.create_text(132, 26, text=f"{kind} · 按字节计算冗余比例", anchor=W,
+                               fill=colors.fg, font=self.ui_font_bold)
+        self.chart.create_text(132, 51, text=f"冗余空间  {self.format_size(extra)} / {self.format_size(total)}",
+                               anchor=W, fill=colors.fg)
+        count_ratio = f"{extra_count / count:.1%}" if count else "—"
+        self.chart.create_text(132, 74, text=f"冗余文件  {extra_count:,} / {count:,} 件（{count_ratio}）",
+                               anchor=W, fill=colors.fg)
+        self.chart.create_rectangle(132, 93, 144, 105, fill=colors.warning, outline="")
+        self.chart.create_text(150, 99, text="冗余", anchor=W, fill=colors.fg)
+        self.chart.create_rectangle(201, 93, 213, 105, fill=colors.info, outline="")
+        self.chart.create_text(219, 99, text="保留", anchor=W, fill=colors.fg)
 
     def update_results(self):
-        self.progress['value'] = 100
-        # 配置 Tag 样式
-        self.tree.tag_configure("duplicate", foreground="#e74c3c") # 浅红色
-        self.tree.tag_configure("original", foreground="#27ae60")  # 浅绿色
-        
-        total_groups = 0
-        
-        count = 1
-        for h, paths in self.duplicates.items():
-            # 策略：保留路径最短的文件
+        self.progress["value"] = 100
+        for paths in self.duplicates.values():
             paths[:] = self.ordered_paths(paths)
-            if self.full_account and not any(self.is_target(path) for path in paths):
-                continue
-            total_groups += 1
-            
-            for i, p in enumerate(paths):
-                try:
-                    stat = self.file_stats[p][1]
-                    size = stat.st_size
-                    size_str = self.format_size(size)
-                    mtime_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_mtime))
-                except:
-                    size_str = "未知"
-                    mtime_str = "未知"
-                
-                status = "保留" if i == 0 else "重复"
-                tags = ("original",) if i == 0 else ("duplicate",)
-                if not self.is_target(p):
-                    status, tags = "月外保留", ("original",)
-                
-                item = self.tree.insert("", tk.END, values=(count, p, size_str, mtime_str, status), tags=tags)
-                self.rows[item] = (h, p)
-                count += 1
-        
+        self.render_rows()
         self.draw_dashboard()
         if not self.file_stats:
             self.dashboard_text.config(text=f"{self.scope_label} · 没有符合条件的文件")
-        hits = self.cache_stats.get("hits", 0)
-        misses = self.cache_stats.get("misses", 0)
-        self.status_label.config(text=f"完成 · {total_groups} 组 · 缓存命中 {hits} · 新计算 {misses}",
-                                 bootstyle="success")
+        if self.snapshot_time:
+            state = " · 仅供查看" if self.snapshot_stale else ""
+            message = f"扫描记录 {self.snapshot_time}{state}"
+        else:
+            hits = self.cache_stats.get("hits", 0)
+            misses = self.cache_stats.get("misses", 0)
+            message = f"完成 · {len(self.duplicates)} 组 · 缓存命中 {hits} · 新计算 {misses}"
+        self.status_label.config(text=message, bootstyle="success")
+
+    def render_rows(self, _event=None):
+        self.tree.delete(*self.tree.get_children())
+        self.rows.clear()
+        self.tree.tag_configure("duplicate", foreground="#e74c3c")
+        self.tree.tag_configure("original", foreground="#27ae60")
+        category = self.cleanup_type.get()
+        for digest, paths in self.duplicates.items():
+            if self.full_account and not any(self.is_target(path) for path in paths):
+                continue
+            keeper = next((path for path in paths if category not in (FILE_TYPES[0], self.file_stats[path][0])),
+                          paths[0])
+            for path in paths:
+                kind, info = self.file_stats[path]
+                if category not in (FILE_TYPES[0], kind):
+                    continue
+                status = self.marks.get(path, "保留" if path == keeper else "重复")
+                if not self.is_target(path):
+                    status = "月外保留"
+                tags = ("duplicate",) if status == "重复" else ("original",)
+                mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info.st_mtime))
+                item = self.tree.insert("", END, values=(
+                    len(self.rows) + 1, path, self.format_size(info.st_size), mtime, status, kind,
+                ), tags=tags)
+                self.rows[item] = (digest, path)
+        self.on_tree_select(None)
 
     def on_tree_select(self, event):
-        selected_items = self.tree.selection()
-        count = len(selected_items)
-        total_size = 0.0
-        
-        for item in selected_items:
-            try:
-                size_str = self.tree.item(item)['values'][2]
-                parts = size_str.split()
-                if len(parts) == 2:
-                    val = float(parts[0])
-                    unit = parts[1]
-                    multipliers = {'B': 1, 'KB': 1024, 'MB': 1024**2, 'GB': 1024**3, 'TB': 1024**4}
-                    total_size += val * multipliers.get(unit, 0)
-            except:
-                pass
-        
-        size_disp = f"{total_size:.2f} B"
-        for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-            if total_size < 1024:
-                size_disp = f"{total_size:.2f} {unit}"
-                break
-            total_size /= 1024
-            
-        self.selection_label.config(text=f"已选中: {count} 个文件 ({size_disp})")
+        paths = [self.rows[item][1] for item in self.tree.selection() if item in self.rows]
+        size = sum(self.file_stats[path][1].st_size for path in paths)
+        self.selection_label.config(text=f"已选 {len(paths)} 件 · {self.format_size(size)}" if paths else "")
 
     def show_menu(self, event):
         item = self.tree.identify_row(event.y)
@@ -594,6 +703,7 @@ class WxCleanerApp:
                 continue
             vals = list(self.tree.item(item)['values'])
             vals[4] = "保留"
+            self.marks[self.rows[item][1]] = "保留"
             self.tree.item(item, values=vals, tags=("original",))
         self.on_tree_select(None)
 
@@ -603,6 +713,7 @@ class WxCleanerApp:
                 continue
             vals = list(self.tree.item(item)['values'])
             vals[4] = "重复"
+            self.marks[self.rows[item][1]] = "重复"
             self.tree.item(item, values=vals, tags=("duplicate",))
         self.on_tree_select(None)
 
@@ -618,6 +729,9 @@ class WxCleanerApp:
 
     def delete_selected(self):
         if self.busy:
+            return
+        if self.snapshot_stale:
+            messagebox.showwarning("清理", "该记录保存后已有文件移动或恢复。请重新扫描后再清理。")
             return
         selected = {self.rows[item][1] for item in self.tree.selection()}
         if not selected:
@@ -638,12 +752,49 @@ class WxCleanerApp:
             messagebox.showwarning("清理", "每组重复文件至少保留一份，请调整选择")
             return
         destination = self.scanned_path / QUARANTINE
-        if not messagebox.askyesno("确认移动", f"将 {len(selected)} 个选中文件移到以下目录？"
-                                   f"\n扫描范围：{self.scope_label}\n\n{destination}\n\n文件在原路径将无法打开。"):
+        if not self.confirm_cleanup(selected, destination):
             return
         self.set_busy(True)
         self.status_label.config(text="正在校验并移动文件…")
         threading.Thread(target=self.move_selected, args=(groups,), daemon=True).start()
+
+    def confirm_cleanup(self, selected, destination):
+        size = sum(self.file_stats[path][1].st_size for path in selected)
+        content = self.result_window("清理预览", self.scope_label, "920x480")
+        window = content.winfo_toplevel()
+        window.grab_set()
+        ttk.Label(content, text=f"待暂存 {len(selected):,} 件 · {self.format_size(size)}").pack(anchor=W)
+        ttk.Label(content, text=f"暂存位置：{destination}").pack(anchor=W, pady=5)
+        frame = ttk.Frame(content)
+        frame.pack(fill=BOTH, expand=True)
+        table = ttk.Treeview(frame, columns=("kind", "path", "size"),
+                             show="headings", selectmode="none")
+        scrollbar = ttk.Scrollbar(frame, command=table.yview)
+        scrollbar.pack(side=RIGHT, fill=Y)
+        table.configure(yscrollcommand=scrollbar.set)
+        table.pack(fill=BOTH, expand=True)
+        for name, title, width in (("kind", "目录类型", 110), ("path", "原相对路径", 620),
+                                   ("size", "大小", 105)):
+            table.heading(name, text=title)
+            table.column(name, width=width, stretch=name == "path")
+        for path in sorted(selected):
+            kind, info = self.file_stats[path]
+            table.insert("", END, values=(kind, str(Path(path).relative_to(self.scanned_path)),
+                                         self.format_size(info.st_size)))
+        ttk.Label(content, text="确认后文件会离开原位置。暂存批次可在「清理批次」里恢复。").pack(anchor=W, pady=6)
+        actions = ttk.Frame(content)
+        actions.pack(fill=X)
+        accepted = False
+
+        def confirm():
+            nonlocal accepted
+            accepted = True
+            window.destroy()
+
+        ttk.Button(actions, text="确认暂存", command=confirm, bootstyle="danger").pack(side=RIGHT)
+        ttk.Button(actions, text="返回", command=window.destroy).pack(side=RIGHT, padx=8)
+        self.root.wait_window(window)
+        return accepted
 
     def move_selected(self, groups):
         moved = set()
@@ -670,7 +821,7 @@ class WxCleanerApp:
                 for source in sorted(targets)
             })
             destination = batch.directory
-        except OSError as error:
+        except (OSError, ValueError) as error:
             errors.append(str(error))
             destination = self.scanned_path / QUARANTINE
 
@@ -685,6 +836,12 @@ class WxCleanerApp:
                     moved.add(source)
                 except OSError as error:
                     errors.append(str(error))
+
+        if moved:
+            try:
+                invalidate_scans(self.scanned_path)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                errors.append(f"扫描记录更新失败：{error}")
 
         def finished():
             for path in moved:

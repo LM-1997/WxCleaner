@@ -10,6 +10,7 @@ MEDIA_FOLDERS = {
     "file": "文件", "img": "图片", "image": "图片",
     "video": "视频", "audio": "语音", "voice": "语音",
 }
+STORAGE_ATTACH = {"filestorage": "msgattach", "msg": "attach"}
 EXTENSIONS = {
     "图片": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"},
     "视频": {".mp4", ".mov", ".mkv", ".avi", ".webm"},
@@ -49,15 +50,14 @@ def media_type(path, account, scoped):
     if not scoped:
         return next((kind for kind, types in EXTENSIONS.items()
                      if path.suffix.lower() in types), "文件")
-    if len(directories) < 2 or directories[0] not in ("filestorage", "msg"):
+    if len(directories) < 2 or directories[0] not in STORAGE_ATTACH:
         return None
     if directories[1] in MEDIA_FOLDERS:
         return MEDIA_FOLDERS[directories[1]]
-    if directories[1] in ("attach", "msgattach") and len(directories) > 3:
-        media_parts = directories[3:]
-        if MONTH.fullmatch(media_parts[0]):
-            media_parts = media_parts[1:]
-        return MEDIA_FOLDERS.get(media_parts[0], "其他") if media_parts else "其他"
+    if directories[1] == STORAGE_ATTACH[directories[0]] and len(directories) > 3:
+        kind_position = 4 if MONTH.fullmatch(directories[3]) else 3
+        if kind_position < len(directories):
+            return MEDIA_FOLDERS.get(directories[kind_position])
     return None
 
 
@@ -73,8 +73,14 @@ def media_files(account, category, month):
                     safe_subdirs.append(name)
             except OSError:
                 continue
-        if scoped and base == account:
-            safe_subdirs = [name for name in safe_subdirs if name.lower() in ("filestorage", "msg")]
+        if scoped:
+            relative = base.relative_to(account)
+            if not relative.parts:
+                safe_subdirs = [name for name in safe_subdirs if name.lower() in STORAGE_ATTACH]
+            elif len(relative.parts) == 1:
+                attachment_folder = STORAGE_ATTACH[relative.name.lower()]
+                safe_subdirs = [name for name in safe_subdirs
+                                if name.lower() in MEDIA_FOLDERS or name.lower() == attachment_folder]
         subdirs[:] = safe_subdirs
         for name in files:
             path = base / name
