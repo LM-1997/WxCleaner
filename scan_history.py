@@ -65,11 +65,12 @@ def _database():
         connection.close()
 
 
-def _key(root):
-    return os.path.normcase(os.path.abspath(root))
+def _key(root, product):
+    key = os.path.normcase(os.path.abspath(root))
+    return key if product == "wechat" else f"{product}:{key}"
 
 
-def save_scan(root, category, month, full_account, duplicates, file_stats):
+def save_scan(root, category, month, full_account, duplicates, file_stats, *, product="wechat"):
     root = Path(root).absolute()
     relative_paths = {path: Path(path).absolute().relative_to(root).as_posix() for path in file_stats}
     files = [
@@ -84,17 +85,17 @@ def save_scan(root, category, month, full_account, duplicates, file_stats):
         connection.execute(
             """INSERT INTO scans (root, category, month, full_account, created_at, file_count, snapshot)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (_key(root), category, month, full_account,
+            (_key(root, product), category, month, full_account,
              datetime.now().astimezone().isoformat(timespec="seconds"), len(files), snapshot),
         )
 
 
-def list_scans(root):
+def list_scans(root, *, product="wechat"):
     with _database() as connection:
         rows = connection.execute(
             """SELECT id, category, month, full_account, created_at, file_count, stale
                FROM scans WHERE root = ? ORDER BY id DESC""",
-            (_key(root),),
+            (_key(root, product),),
         ).fetchall()
     return [ScanRecord(row[0], row[1], row[2], bool(row[3]), row[4], row[5], bool(row[6]))
             for row in rows]
@@ -110,11 +111,11 @@ def _from_relative(root, relative):
     return str(root / path)
 
 
-def load_scan(root, record_id):
+def load_scan(root, record_id, *, product="wechat"):
     root = Path(root).absolute()
     with _database() as connection:
         row = connection.execute("SELECT snapshot FROM scans WHERE root = ? AND id = ?",
-                                 (_key(root), record_id)).fetchone()
+                                 (_key(root, product), record_id)).fetchone()
     if row is None:
         raise ValueError("当前账号没有这条扫描记录")
 
@@ -138,6 +139,6 @@ def load_scan(root, record_id):
     return groups, file_stats
 
 
-def invalidate_scans(root):
+def invalidate_scans(root, *, product="wechat"):
     with _database() as connection:
-        connection.execute("UPDATE scans SET stale = 1 WHERE root = ? AND stale = 0", (_key(root),))
+        connection.execute("UPDATE scans SET stale = 1 WHERE root = ? AND stale = 0", (_key(root, product),))

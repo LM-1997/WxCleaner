@@ -1,6 +1,6 @@
 import os
 import hashlib
-from wechat_scope import FILE_TYPES, media_files
+from wechat_scope import FILE_TYPES, WECHAT, media_files
 from collections import defaultdict
 from hash_cache import HashCache
 
@@ -34,7 +34,7 @@ def find_duplicates(scan_path, progress_callback=None):
 
 
 def scan_media(scan_path, category=FILE_TYPES[0], month="", progress_callback=None, *,
-               all_months=False, cache_path=None, cache_stats=None):
+               all_months=False, cache_path=None, cache_stats=None, product=WECHAT):
     if progress_callback:
         progress_callback(0, 0, "正在统计文件总数...")
 
@@ -42,7 +42,7 @@ def scan_media(scan_path, category=FILE_TYPES[0], month="", progress_callback=No
     file_stats = {}
     seen = set()
     scan_month = "" if all_months else month
-    for path, kind, info in media_files(scan_path, category, scan_month):
+    for path, kind, info in media_files(scan_path, category, scan_month, product):
         identity = (info.st_dev, info.st_ino)
         if info.st_ino and identity in seen:
             continue

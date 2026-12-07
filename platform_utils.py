@@ -2,6 +2,8 @@ import os
 import sys
 import subprocess
 
+from wechat_scope import QQNT, WECHAT
+
 
 def get_platform_font(is_bold=False, size=10):
     """
@@ -31,7 +33,7 @@ def should_load_ico():
     return sys.platform == "win32"
 
 
-def get_default_wechat_path():
+def get_default_wechat_path(product=WECHAT):
     """
     获取不同操作系统下微信接收文件的默认存储路径。
     - Windows: ~/Documents/WeChat Files 或 ~/Documents/xwechat_files
@@ -40,10 +42,13 @@ def get_default_wechat_path():
     """
     if sys.platform == "win32":
         documents = os.path.join(os.path.expanduser("~"), "Documents")
+        if product == QQNT:
+            directory = os.path.join(documents, "Tencent Files")
+            return directory if os.path.isdir(directory) else ""
         candidates = [os.path.join(documents, name) for name in ("WeChat Files", "xwechat_files")]
         existing = [path for path in candidates if os.path.isdir(path)]
         return documents if len(existing) == 2 else next(iter(existing), "")
-    elif sys.platform == "darwin":
+    elif sys.platform == "darwin" and product == WECHAT:
         return os.path.expanduser("~/Library/Containers/com.tencent.xinWeChat/")
     return ""
 
