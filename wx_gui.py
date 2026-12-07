@@ -32,7 +32,9 @@ class WxCleanerApp:
     def __init__(self, root):
         self.root = root
         self.root.title("WxCleaner - QQ NT 和微信重复文件清理")
-        self.root.geometry("1100x800")
+        self.fit_window(self.root, 1100, 800)
+        self.root.minsize(min(700, self.root.winfo_screenwidth() - 32),
+                          min(520, self.root.winfo_screenheight() - 96))
         
         # 跨平台字体配置
         self.ui_font_normal = get_platform_font(is_bold=False, size=10)
@@ -81,34 +83,41 @@ class WxCleanerApp:
         self.refresh_accounts()
 
     def setup_ui(self):
-        main_frame = ttk.Frame(self.root, padding="15")
+        main_frame = ttk.Frame(self.root, padding=8)
         main_frame.pack(fill=BOTH, expand=YES)
         
         self.tabs = ttk.Notebook(main_frame)
-        self.tabs.pack(fill=BOTH, expand=YES)
-        self.scan_page, self.results_page = (ttk.Frame(self.tabs, padding=16) for _ in range(2))
+        self.scan_page, self.results_page = (ttk.Frame(self.tabs, padding=8) for _ in range(2))
         self.tabs.add(self.scan_page, text="1  扫描")
         self.tabs.add(self.results_page, text="2  查看副本")
         self.tabs.tab(self.results_page, state="disabled")
         self.tabs.bind("<<NotebookTabChanged>>", self.on_page_change)
 
+        scan_actions = ttk.Frame(self.scan_page)
+        scan_actions.pack(side=BOTTOM, fill=X, pady=(4, 0))
+        self.scan_button = ttk.Button(scan_actions, text="开始新扫描", command=self.start_scan_thread,
+                                      bootstyle="primary")
+        self.scan_button.pack(side=LEFT)
+        self.history_open = ttk.Button(scan_actions, text="打开选中记录", command=self.open_scan_record)
+        self.history_open.pack(side=RIGHT)
+
         product_row = ttk.Frame(self.scan_page)
-        product_row.pack(fill=X, pady=(0, 10))
+        product_row.pack(fill=X, pady=(0, 6))
         ttk.Label(product_row, text="清理应用").pack(side=LEFT, padx=(0, 8))
         self.product_box = ttk.Combobox(product_row, state="readonly", values=tuple(PRODUCTS), width=14)
         self.product_box.current(0)
         self.product_box.pack(side=LEFT)
         self.product_box.bind("<<ComboboxSelected>>", self.switch_product)
 
-        top_frame = ttk.Labelframe(self.scan_page, text="应用数据目录", padding=12)
-        top_frame.pack(fill=X, pady=(0, 10))
+        top_frame = ttk.Labelframe(self.scan_page, text="应用数据目录", padding=6)
+        top_frame.pack(fill=X, pady=(0, 6))
         self.entry = ttk.Entry(top_frame, textvariable=self.scan_path, font=self.ui_font_normal)
         self.entry.pack(side=LEFT, fill=X, expand=YES)
         self.folder_button = ttk.Button(top_frame, text="选择目录", command=self.browse_folder)
         self.folder_button.pack(side=LEFT, padx=(8, 0))
 
         identity = ttk.Frame(self.scan_page)
-        identity.pack(fill=X, pady=(0, 12))
+        identity.pack(fill=X, pady=(0, 6))
         ttk.Label(identity, text="账号").pack(side=LEFT)
         self.account_box = ttk.Combobox(identity, state="readonly", width=32)
         self.account_box.pack(side=LEFT, padx=8)
@@ -116,8 +125,8 @@ class WxCleanerApp:
         self.account_label = ttk.Label(identity, bootstyle="secondary")
         self.account_label.pack(side=LEFT, padx=8)
 
-        filters = ttk.Labelframe(self.scan_page, text="扫描范围", padding=12)
-        filters.pack(fill=X, pady=(0, 12))
+        filters = ttk.Labelframe(self.scan_page, text="扫描范围", padding=6)
+        filters.pack(fill=X, pady=(0, 6))
         ttk.Label(filters, text="附件类型").grid(row=0, column=0, sticky=W)
         self.category_box = ttk.Combobox(filters, state="readonly", values=file_types(self.product), width=12)
         self.category_box.current(0)
@@ -129,13 +138,10 @@ class WxCleanerApp:
         self.cross_month = tk.BooleanVar()
         ttk.Checkbutton(filters, text="跨月比较，在结果中只允许删除指定月份",
                         variable=self.cross_month).grid(row=1, column=0, columnspan=5, sticky=W, pady=(8, 0))
-        self.scan_button = ttk.Button(self.scan_page, text="开始新扫描", command=self.start_scan_thread,
-                                      bootstyle="primary")
-        self.scan_button.pack(anchor=W, pady=(0, 12))
         self.setup_scan_history()
 
         dashboard = ttk.Labelframe(self.results_page, text="存储看板", padding=10)
-        dashboard.pack(fill=X, pady=(0, 10))
+        dashboard.pack(fill=X, pady=(0, 6))
         self.dashboard_text = ttk.Label(dashboard, text="扫描完成后显示当前范围的统计")
         self.dashboard_text.pack(anchor=W)
         self.dashboard_totals = {}
@@ -153,7 +159,6 @@ class WxCleanerApp:
         
         # --- 中间列表区域 ---
         list_frame = ttk.Labelframe(self.results_page, text="重复副本", padding="10")
-        list_frame.pack(fill=BOTH, expand=YES)
         cleanup_filters = ttk.Frame(list_frame)
         cleanup_filters.pack(fill=X, pady=(0, 6))
         ttk.Label(cleanup_filters, text="清理类型").pack(side=LEFT)
@@ -208,12 +213,13 @@ class WxCleanerApp:
         self.tree.bind("<Button-3>", self.show_menu)
         
         # --- 底部操作栏 ---
-        bottom_frame = ttk.Frame(main_frame, padding="10")
-        bottom_frame.pack(fill=X, pady=(10, 0))
+        bottom_frame = ttk.Frame(main_frame, padding=(4, 4, 4, 0))
+        bottom_frame.pack(side=BOTTOM, fill=X)
+        self.tabs.pack(fill=BOTH, expand=YES)
         
         # 进度条
         self.progress = ttk.Progressbar(bottom_frame, orient=HORIZONTAL, mode='determinate', bootstyle="success-striped")
-        self.progress.pack(fill=X, pady=(0, 10))
+        self.progress.pack(fill=X, pady=(0, 4))
         
         # 状态与统计信息栏
         info_frame = ttk.Frame(bottom_frame)
@@ -222,20 +228,21 @@ class WxCleanerApp:
         self.status_label = ttk.Label(info_frame, text="准备就绪", bootstyle="secondary", font=self.ui_font_normal)
         self.status_label.pack(side=LEFT)
         
-        result_actions = ttk.Frame(self.results_page, padding=(0, 10, 0, 0))
-        result_actions.pack(fill=X)
+        result_actions = ttk.Frame(self.results_page, padding=(0, 4, 0, 0))
+        result_actions.pack(side=BOTTOM, fill=X)
         self.results_destination = ttk.Label(self.results_page, bootstyle="secondary", wraplength=1000)
-        self.results_destination.pack(fill=X, pady=(6, 0))
+        self.results_destination.pack(side=BOTTOM, fill=X, pady=(4, 0))
         self.selection_label = ttk.Label(result_actions, text="", bootstyle="danger", font=self.ui_font_bold)
-        self.selection_label.pack(side=LEFT, padx=20)
+        self.selection_label.pack(fill=X, padx=4)
         
         # 按钮
         btn_frame = ttk.Frame(result_actions)
-        btn_frame.pack(side=RIGHT)
+        btn_frame.pack(anchor=E)
         
         ttk.Button(btn_frame, text="打开旧暂存目录", command=self.open_old_staging).pack(side=LEFT, padx=5)
         ttk.Button(btn_frame, text="选择建议删除项", command=self.select_all_duplicates, bootstyle="warning-outline").pack(side=LEFT, padx=5)
         ttk.Button(btn_frame, text="预览并删除", command=self.delete_selected, bootstyle="danger").pack(side=LEFT, padx=5)
+        list_frame.pack(fill=BOTH, expand=YES)
 
     def show_page(self, page):
         self.tabs.select({"scan": self.scan_page, "results": self.results_page}[page])
@@ -397,7 +404,7 @@ class WxCleanerApp:
         self.root.after(0, finished)
 
     def setup_scan_history(self):
-        area = ttk.Labelframe(self.scan_page, text="最近的扫描记录", padding=12)
+        area = ttk.Labelframe(self.scan_page, text="最近的扫描记录", padding=6)
         area.pack(fill=BOTH, expand=YES)
         self.history_status = ttk.Label(area, bootstyle="secondary")
         self.history_status.pack(anchor=W, pady=(0, 6))
@@ -415,8 +422,6 @@ class WxCleanerApp:
         self.history_table.configure(yscrollcommand=scroll.set)
         self.history_table.pack(fill=BOTH, expand=YES)
         self.history_table.bind("<Double-1>", self.open_scan_record)
-        self.history_open = ttk.Button(area, text="打开选中记录", command=self.open_scan_record)
-        self.history_open.pack(anchor=E, pady=(8, 0))
         self.scan_records = []
 
     def selected_directory(self):
@@ -546,10 +551,20 @@ class WxCleanerApp:
         order.bind("<<ComboboxSelected>>", draw)
         chart.bind("<Configure>", draw)
 
+    @staticmethod
+    def fit_window(window, width, height):
+        screen_width = window.winfo_screenwidth()
+        available_height = window.winfo_screenheight() - 48
+        width = min(width, screen_width - 32)
+        height = min(height, available_height - 48)
+        left = (screen_width - width) // 2
+        top = (available_height - height) // 2
+        window.geometry(f"{width}x{height}+{left}+{top}")
+
     def result_window(self, title, scope, geometry):
         window = tk.Toplevel(self.root)
         window.title(title)
-        window.geometry(geometry)
+        self.fit_window(window, *map(int, geometry.split("x")))
         window.transient(self.root)
         content = ttk.Frame(window, padding=12)
         content.pack(fill=BOTH, expand=True)
@@ -738,11 +753,13 @@ class WxCleanerApp:
         if any(len(paths) == len(targets) for paths, targets in groups.values()):
             messagebox.showwarning("清理", "每组重复文件至少保留一份，请调整选择")
             return
-        if not self.confirm_cleanup(selected):
+        mode = self.confirm_cleanup(selected)
+        if mode is None:
             return
         self.set_busy(True)
-        self.status_label.config(text="正在校验并移到回收站…")
-        threading.Thread(target=self.move_selected, args=(groups,), daemon=True).start()
+        action = "直接删除" if mode == "direct" else "移到回收站"
+        self.status_label.config(text=f"正在校验并{action}…")
+        threading.Thread(target=self.move_selected, args=(groups, mode), daemon=True).start()
 
     def confirm_cleanup(self, selected):
         size = sum(self.file_stats[path][1].st_size for path in selected)
@@ -750,7 +767,41 @@ class WxCleanerApp:
         window = content.winfo_toplevel()
         window.grab_set()
         ttk.Label(content, text=f"待删除 {len(selected):,} 件 · {self.format_size(size)}").pack(anchor=W)
-        ttk.Label(content, text="删除方式：移到系统回收站").pack(anchor=W, pady=5)
+        mode = tk.StringVar(value="recycle")
+        options = ttk.Frame(content)
+        options.pack(fill=X, pady=5)
+        ttk.Label(options, text="删除方式").pack(side=LEFT)
+        ttk.Radiobutton(options, text="移到回收站", variable=mode, value="recycle").pack(side=LEFT, padx=8)
+        ttk.Radiobutton(options, text="直接删除", variable=mode, value="direct").pack(side=LEFT)
+
+        actions = ttk.Frame(content)
+        actions.pack(side=BOTTOM, fill=X, pady=(6, 0))
+        notice = ttk.Label(content)
+        notice.pack(side=BOTTOM, anchor=W, pady=6)
+        accepted = None
+
+        def confirm():
+            nonlocal accepted
+            selected_mode = mode.get()
+            if selected_mode == "direct" and not messagebox.askyesno(
+                    "确认直接删除", f"永久删除 {len(selected):,} 件文件？此操作无法撤销。",
+                    parent=window, default="no"):
+                return
+            accepted = selected_mode
+            window.destroy()
+
+        confirm_button = ttk.Button(actions, command=confirm, bootstyle="danger")
+        confirm_button.pack(side=RIGHT)
+        ttk.Button(actions, text="返回", command=window.destroy).pack(side=RIGHT, padx=8)
+
+        def update_mode(*_):
+            direct = mode.get() == "direct"
+            notice.configure(text="文件将永久删除，无法从回收站恢复。" if direct else
+                             "可从系统回收站恢复文件。")
+            confirm_button.configure(text="直接删除" if direct else "移到回收站")
+
+        mode.trace_add("write", update_mode)
+        update_mode()
         frame = ttk.Frame(content)
         frame.pack(fill=BOTH, expand=True)
         table = ttk.Treeview(frame, columns=("kind", "path", "size"),
@@ -767,22 +818,11 @@ class WxCleanerApp:
             kind, info = self.file_stats[path]
             table.insert("", END, values=(kind, str(Path(path).relative_to(self.scanned_path)),
                                          self.format_size(info.st_size)))
-        ttk.Label(content, text="文件会离开原位置，可以通过系统回收站恢复。").pack(anchor=W, pady=6)
-        actions = ttk.Frame(content)
-        actions.pack(fill=X)
-        accepted = False
-
-        def confirm():
-            nonlocal accepted
-            accepted = True
-            window.destroy()
-
-        ttk.Button(actions, text="移到回收站", command=confirm, bootstyle="danger").pack(side=RIGHT)
-        ttk.Button(actions, text="返回", command=window.destroy).pack(side=RIGHT, padx=8)
         self.root.wait_window(window)
         return accepted
 
-    def move_selected(self, groups):
+    def move_selected(self, groups, mode):
+        direct = mode == "direct"
         moved = set()
         errors = []
 
@@ -808,7 +848,10 @@ class WxCleanerApp:
                 try:
                     verify(keeper, digest)
                     verify(path, digest)
-                    recycle_file(path)
+                    if direct:
+                        path.unlink()
+                    else:
+                        recycle_file(path)
                     moved.add(source)
                 except OSError as error:
                     errors.append(str(error))
@@ -832,7 +875,8 @@ class WxCleanerApp:
             self.selection_label.config(text="")
             self.set_busy(False)
             self.update_results()
-            summary = f"已移到回收站 {len(moved)} 件文件。"
+            action = "已直接删除" if direct else "已移到回收站"
+            summary = f"{action} {len(moved)} 件文件。"
             self.status_label.config(text=summary)
             if errors:
                 messagebox.showwarning("删除结果", f"{summary}\n失败 {len(errors)} 项\n" + "\n".join(errors[:5]))
